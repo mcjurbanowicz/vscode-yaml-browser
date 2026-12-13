@@ -35,6 +35,7 @@ export class ADOYAMLInspectorExtension {
   private cachingRegistry: CachingRegistry;
   private templateScanner: TemplateScanner;
   private yamlValidator: YamlValidator;
+  private templateExpander: TemplateExpander;
   private treeProvider: TemplateExplorerProvider;
   private readonly templateTreeView: vscode.TreeView<TemplateTreeNode>;
   private readonly controlsViewProvider: YamlControlsViewProvider;
@@ -42,7 +43,6 @@ export class ADOYAMLInspectorExtension {
   private readonly structureTreeView: vscode.TreeView<YamlStructureItem>;
   private disposables: vscode.Disposable[] = [];
   private readonly diagnostics: vscode.DiagnosticCollection;
-  private readonly templateExpander = new TemplateExpander();
   private scanResults: ScanResult[] = [];
   private scanDiagnostics = new Map<string, vscode.Diagnostic[]>();
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -58,6 +58,9 @@ export class ADOYAMLInspectorExtension {
     this.templateScanner = new TemplateScanner(
       this.cachingRegistry,
       this.settingsManager.resolveScanRoot()
+    );
+    this.templateExpander = new TemplateExpander(
+      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || this.settingsManager.resolveScanRoot()
     );
     this.yamlValidator = new YamlValidator();
     this.treeProvider = new TemplateExplorerProvider();

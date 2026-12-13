@@ -2,6 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
 import { CachingRegistry } from '../caching/CachingRegistry';
+import { matchesGlob, resolveTemplatePath } from '../utils/templateSecurity';
 import {
   TemplateReferenceTree,
   TemplateNode,
@@ -152,8 +153,14 @@ export class TemplateScanner {
     ]);
     const signatures: Record<string, number> = {};
     for (const filePath of filePaths) {
-      const stat = await fs.stat(filePath);
-      signatures[filePath] = stat.mtimeMs;
+      try {
+        const stat = await fs.stat(filePath);
+        signatures[filePath] = stat.mtimeMs;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
+        }
+      }
     }
     return signatures;
   }
@@ -337,25 +344,6 @@ export class TemplateScanner {
   }
 
   /**
-   * Recursively build the tree from a node.
-   */
-  private buildTree(
-    node: TemplateNode,
-    tree: TemplateNode,
-    nodeMap: Map<string, TemplateNode>,
-    currentDepth: number
-  ): void {
-    if (currentDepth >= 0) {
-      tree.children.push(node);
-    }
-
-    // Recurse into children
-    for (const child of node.children) {
-      this.buildTree(child, tree, nodeMap, currentDepth - 1);
-    }
-  }
-
-  /**
    * Find all template references in a YAML document.
    */
   private findTemplateReferences(
@@ -433,6 +421,12 @@ export class TemplateScanner {
         };
       }
     }
+    for (let index = startLine; index < lines.length; index++) {
+      const column = lines[index].indexOf(templatePath);
+      if (column >= 0) {
+        return { line: index + 1, column: column + 1 };
+      }
+    }
     return undefined;
   }
 
@@ -445,21 +439,21 @@ export class TemplateScanner {
     }
 
     const docObj = doc as Record<string, unknown>;
-    if (!docObj.parameters || !Array.isArray(docObj.parameters)) {
-      return null;
-    }
-
     const params: Record<string, unknown> = {};
-    for (const param of docObj.parameters) {
-      if (param && typeof param === 'object') {
-        const paramName = (param as Record<string, unknown>).name;
-        if (typeof paramName === 'string') {
-          params[paramName] = param;
+    if (Array.isArray(docObj.parameters)) {
+      for (const param of docObj.parameters) {
+        if (param && typeof param === 'object') {
+          const paramName = (param as Record<string, unknown>).name;
+          if (typeof paramName === 'string') {
+            params[paramName] = param;
+          }
         }
       }
+    } else if (docObj.parameters && typeof docObj.parameters === 'object') {
+      Object.assign(params, docObj.parameters);
     }
 
-    return params;
+    return Object.keys(params).length > 0 ? params : null;
   }
 
   /**
@@ -500,9 +494,7 @@ export class TemplateScanner {
     sourceFile: string,
     _depth: number
   ): string {
-    return path.isAbsolute(templatePath)
-      ? path.normalize(templatePath)
-      : path.resolve(path.dirname(sourceFile), templatePath);
+    return resolveTemplatePath(templatePath, sourceFile, this.workspaceRoot);
   }
 
   /**
@@ -544,17 +536,6 @@ export class TemplateScanner {
   }
 
   private matchesAnyPattern(value: string, patterns: string[]): boolean {
-    return patterns.some((pattern) => {
-      const optionalPrefix = pattern.startsWith('**/');
-      const normalizedPattern = pattern.replace(/^\*\*\//, '');
-      const expression = normalizedPattern
-        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*\*/g, '.*')
-        .replace(/\*/g, '[^/]*')
-        .replace(/\?/g, '.');
-      return new RegExp(`^${optionalPrefix ? '(?:.*/)?' : ''}${expression}$`).test(
-        value.replace(/\\/g, '/')
-      );
-    });
+    return patterns.some((pattern) => matchesGlob(value, pattern));
   }
 }

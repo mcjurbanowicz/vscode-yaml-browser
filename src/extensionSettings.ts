@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as os from 'os';
 import * as vscode from 'vscode';
+import { isPathWithin, matchesGlob } from './utils/templateSecurity';
 
 export interface ExtensionSettings {
   enabled: boolean;
@@ -215,18 +216,26 @@ export class ExtensionSettingsManager {
 
   resolveCachePath(): string {
     const configuredPath = this.settings.cachePath;
+    const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (configuredPath === '~') {
       return os.homedir();
     }
     if (configuredPath.startsWith('~/')) {
       return path.join(os.homedir(), configuredPath.slice(2));
     }
-    return path.resolve(configuredPath);
+    const resolvedPath = path.isAbsolute(configuredPath)
+      ? path.resolve(configuredPath)
+      : path.resolve(workspaceFolder || os.homedir(), configuredPath);
+    const allowedRoot = workspaceFolder || os.homedir();
+    if (!isPathWithin(allowedRoot, resolvedPath) && !isPathWithin(os.homedir(), resolvedPath)) {
+      console.warn(`[ADO Inspector] Cache path escapes allowed roots: ${configuredPath}`);
+      return workspaceFolder
+        ? path.join(workspaceFolder, '.ado-cache')
+        : path.join(os.homedir(), '.ado-cache');
+    }
+    return resolvedPath;
   }
 
-  /**
-   * Check if a file should be included in the scan.
-   */
   async shouldIncludeFile(filePath: string): Promise<boolean> {
     try {
       const stat = await vscode.workspace.fs.stat(vscode.Uri.file(filePath));
@@ -238,25 +247,17 @@ export class ExtensionSettingsManager {
     }
 
     const fileName = path.basename(filePath);
-    const relativePath = path.relative(
-      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '',
-      filePath
-    );
-
-    // Check include patterns
+    const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+    const relativePath = path.relative(workspaceFolder, filePath).replace(/\\/g, '/');
     const matchesInclude = this.settings.includePatterns.some((pattern) =>
-      new RegExp(pattern).test(fileName)
+      matchesGlob(fileName, pattern)
     );
-
     if (!matchesInclude) {
       return false;
     }
-
-    // Check exclude patterns
     const matchesExclude = this.settings.excludePatterns.some((pattern) =>
-      new RegExp(pattern).test(relativePath)
+      matchesGlob(relativePath, pattern)
     );
-
     return !matchesExclude;
   }
 

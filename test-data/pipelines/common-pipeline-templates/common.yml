@@ -24,6 +24,11 @@ stages:
     jobs:
       - job: BaseJob
         displayName: 'Base Job'
+        variables:
+          - template: ../vars.yml
+            parameters:
+              variableName: 'baseVar'
+              value: 'value-from-common'
         steps:
           - ${{ if eq(parameters.shell, 'bash') }}:
               - pwsh: |
@@ -35,11 +40,6 @@ stages:
                   Write-Output "Using PowerShell"
                   Write-Output "PowerShell version: $($PSVersionTable.PSVersion)"
                 displayName: 'Shell Setup'
-
-          - template: ../vars.yml
-            parameters:
-              variableName: 'baseVar'
-              value: 'value-from-common'
 
           - ${{ parameters.steps }}
 

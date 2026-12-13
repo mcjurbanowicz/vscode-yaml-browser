@@ -14,6 +14,10 @@ const {
 const { buildYamlStructure } = require('../out/tree/YamlStructure');
 const { referenceDisplayPath } = require('../out/tree/referencePath');
 const yaml = require('yaml');
+const {
+  resolveTemplatePath,
+  matchesGlob,
+} = require('../out/utils/templateSecurity');
 
 const pipelineRoot = path.resolve(__dirname, '..', 'test-data', 'pipelines');
 const config = {
@@ -699,6 +703,35 @@ test('includes structure from every YAML document without displaying document se
   assert.equal(nodes[0].children[0].label, 'first');
   assert.equal(nodes[1].children[0].label, 'Second');
   assert.notEqual(nodes[0].id, nodes[1].id);
+});
+
+test('constrains template paths to the workspace root', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-security-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  const sourceFile = path.join(fixtureRoot, 'pipelines', 'main.yml');
+
+  assert.equal(
+    resolveTemplatePath('/templates/job.yml', sourceFile, fixtureRoot),
+    path.join(fixtureRoot, 'templates', 'job.yml')
+  );
+  assert.throws(
+    () => resolveTemplatePath('../../outside.yml', sourceFile, fixtureRoot),
+    /escapes the workspace/
+  );
+});
+
+test('matches include and exclude settings with bounded glob matching', () => {
+  assert.equal(matchesGlob('nested/build.yml', '*.yml'), false);
+  assert.equal(matchesGlob('build.yml', '*.yml'), true);
+  assert.equal(matchesGlob('nested/build.yml', '**/node_modules/**'), false);
+  assert.equal(matchesGlob('nested/node_modules/build.yml', '**/node_modules/**'), true);
+});
+
+test('rejects a filesystem root as the cache directory', () => {
+  assert.throws(
+    () => new CachingRegistry(path.parse(process.cwd()).root, 10, true),
+    /filesystem root/
+  );
 });
 
 test('labels stage, job, and step template references by filename with a distinct icon', () => {

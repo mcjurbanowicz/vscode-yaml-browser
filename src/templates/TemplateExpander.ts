@@ -1,6 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
+import { resolveTemplatePath } from '../utils/templateSecurity';
 
 type ParameterValues = Record<string, unknown>;
 
@@ -8,14 +9,36 @@ const parameterExpression = /^\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}$/;
 const embeddedParameterExpression = /\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}/g;
 
 export class TemplateExpander {
+  private workspaceRoot: string;
+  private readonly workspaceRootExplicit: boolean;
+  private readonly maxExpansionDepth = 20;
+  private readonly maxExpandedCharacters = 5 * 1024 * 1024;
+
+  constructor(workspaceRoot?: string) {
+    this.workspaceRoot = workspaceRoot ? path.resolve(workspaceRoot) : process.cwd();
+    this.workspaceRootExplicit = workspaceRoot !== undefined;
+  }
+
   async expand(filePath: string, content: string): Promise<string> {
+    if (!this.workspaceRootExplicit) {
+      this.workspaceRoot = path.dirname(path.resolve(filePath));
+    }
     const expanded = await this.expandFile(
       path.resolve(filePath),
       content,
       {},
       new Set()
     );
-    return yaml.stringify(expanded);
+    let output = yaml.stringify(expanded);
+    if (/extends\s*:/.test(content) || /\$\{\{\s*(?:if|each)\b/.test(content)) {
+      output =
+        '# NOTE: This is a syntax-expanded preview. Azure DevOps compile-time if/each branches and extends merging may differ.\n' +
+        output;
+    }
+    if (output.length > this.maxExpandedCharacters) {
+      throw new Error(`Expanded template output exceeds ${this.maxExpandedCharacters} characters.`);
+    }
+    return output;
   }
 
   private async expandFile(
@@ -24,6 +47,9 @@ export class TemplateExpander {
     suppliedParameters: ParameterValues,
     ancestors: Set<string>
   ): Promise<unknown> {
+    if (ancestors.size > this.maxExpansionDepth) {
+      throw new Error(`Template expansion exceeded maximum depth of ${this.maxExpansionDepth}.`);
+    }
     const normalizedPath = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
     if (ancestors.has(normalizedPath)) {
       throw new Error(`Circular template reference: ${filePath}`);
@@ -144,6 +170,13 @@ export class TemplateExpander {
             values[item.name] = this.resolveValue(item.default, values);
           }
         }
+      } else if (this.isMapping(definitions)) {
+        for (const [name, definition] of Object.entries(definitions)) {
+          if (!this.isMapping(definition) || !('default' in definition)) {
+            continue;
+          }
+          values[name] = this.resolveValue(definition.default, values);
+        }
       }
     }
 
@@ -198,7 +231,7 @@ export class TemplateExpander {
 
     const expanded: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(objectValue)) {
-      const childSectionContext = ['stages', 'jobs', 'steps'].includes(key)
+      const childSectionContext = ['stages', 'jobs', 'steps', 'variables'].includes(key)
         ? key
         : sectionContext;
       expanded[key] = await this.expandValue(
@@ -227,7 +260,7 @@ export class TemplateExpander {
       throw new Error(`Only local template paths can be expanded: ${templatePath}`);
     }
 
-    const resolvedPath = path.resolve(path.dirname(sourcePath), templatePath);
+    const resolvedPath = resolveTemplatePath(templatePath, sourcePath, this.workspaceRoot);
     let templateContent: string;
     try {
       templateContent = await fs.readFile(resolvedPath, 'utf8');

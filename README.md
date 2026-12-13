@@ -42,6 +42,8 @@ opens an editable, unsaved YAML document with local templates recursively
 inlined. Simple template
 parameter references are substituted; compile-time `if` and `each` expressions
 remain unchanged. The source pipeline and templates are not modified.
+**Validate YAML** performs syntax-only YAML validation; it does not apply an
+Azure DevOps pipeline schema or validate service-specific pipeline semantics.
 Use **Generate Decision Paths** to simulate the conditions in either a pipeline
 or an already-expanded YAML document. The command suggests parameter and
 variable values found in condition expressions, highlights the route for the

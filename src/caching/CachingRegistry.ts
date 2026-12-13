@@ -35,6 +35,11 @@ export class CachingRegistry {
     maxEntries: number = 1000,
     enabled: boolean = true
   ) {
+    const resolvedCachePath = path.resolve(cachePath);
+    const pathRoot = path.parse(resolvedCachePath).root;
+    if (enabled && resolvedCachePath === pathRoot) {
+      throw new Error('Refusing to use a filesystem root as the cache directory.');
+    }
     this.cachePath = cachePath;
     this.cacheFileName = 'ado-cache.json';
     this.enabled = enabled;

@@ -13,7 +13,17 @@ fi
 
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ ! -s "$NVM_DIR/nvm.sh" ]; then
-  curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null bash
+  nvm_installer="$(mktemp)"
+  curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh -o "$nvm_installer"
+  expected_sha256="2d8359a64a3cb07c02389ad88ceecd43f2fa469c06104f92f98df5b6f315275f"
+  actual_sha256="$(sha256sum "$nvm_installer" | awk '{print $1}')"
+  if [ "$actual_sha256" != "$expected_sha256" ]; then
+    rm -f "$nvm_installer"
+    echo "nvm installer checksum mismatch."
+    exit 1
+  fi
+  PROFILE=/dev/null bash "$nvm_installer"
+  rm -f "$nvm_installer"
 fi
 
 # nvm is a shell function, so load it for this script explicitly.
@@ -25,7 +35,8 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$repo_root"
 
 if [ -f package-lock.json ]; then
-  npm ci
+  npm ci --ignore-scripts
+  npm rebuild esbuild
 else
   npm install
 fi

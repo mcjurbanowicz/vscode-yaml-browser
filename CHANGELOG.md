@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.16
+- Secured local template resolution against workspace escapes and added depth/output limits for template expansion.
+- Replaced settings regular expressions with bounded glob matching and restricted cache directory locations.
+- Added NVM installer checksum verification and reproducible WSL dependency setup.
+- Fixed missing-template cache signatures, variables-template expansion, mapping-form parameters, reference locations, and dynamic document links.
+- Added an expansion preview warning, syntax-only validation documentation, and mapping-form parameter support.
+- Upgraded ESLint tooling to v10 and cleared package audit findings.
+
 ## 0.0.15
 - Put YAML Inspector in the side bar and kept YAML Controls in the bottom panel.
 

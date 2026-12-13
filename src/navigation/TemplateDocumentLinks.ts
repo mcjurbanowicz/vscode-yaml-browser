@@ -1,5 +1,5 @@
-import * as path from 'path';
 import * as vscode from 'vscode';
+import { resolveTemplatePath } from '../utils/templateSecurity';
 
 const templateLine = /^(\s*(?:-\s*)?template:\s*)(?:(['"])([^'"]+)\2|([^\s#]+))\s*(?:#.*)?$/;
 
@@ -12,23 +12,27 @@ export class TemplateDocumentLinkProvider implements vscode.DocumentLinkProvider
       const match = templateLine.exec(line);
       if (match) {
         const reference = (match[3] ?? match[4] ?? '').trim();
-        if (reference && !reference.includes('${{') && !reference.includes('@')) {
+        if (reference && !reference.includes('${{') && !reference.includes('@') && !reference.startsWith('$(')) {
           const quoted = match[2] !== undefined;
           const referenceColumn = match[1].length + (quoted ? 1 : 0);
           const range = new vscode.Range(
             new vscode.Position(lineNumber, referenceColumn),
             new vscode.Position(lineNumber, referenceColumn + reference.length)
           );
-          const targetPath = path.resolve(
-            path.dirname(document.uri.fsPath),
-            reference
-          );
-          links.push(
-            new vscode.DocumentLink(
-              range,
-              vscode.Uri.file(targetPath)
-            )
-          );
+          const workspaceFolder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
+          if (workspaceFolder) {
+            try {
+              const targetPath = resolveTemplatePath(reference, document.uri.fsPath, workspaceFolder);
+              links.push(
+                new vscode.DocumentLink(
+                  range,
+                  vscode.Uri.file(targetPath)
+                )
+              );
+            } catch {
+              continue;
+            }
+          }
         }
       }
     }
