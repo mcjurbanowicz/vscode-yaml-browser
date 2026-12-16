@@ -1,9 +1,20 @@
 import * as yaml from 'yaml';
 import { YamlDiagnostic } from '../types/diagnostic';
+import { MAX_YAML_FILE_SIZE_BYTES } from '../utils/readYamlFile';
 
 export class YamlValidator {
   validate(content: string, filePath: string): YamlDiagnostic[] {
     const diagnostics: YamlDiagnostic[] = [];
+    if (Buffer.byteLength(content, 'utf8') > MAX_YAML_FILE_SIZE_BYTES) {
+      return [{
+        file: filePath,
+        line: 1,
+        column: 1,
+        message: 'YAML file exceeds the 5 MiB scan limit.',
+        severity: 'error',
+        code: 'FILE_TOO_LARGE',
+      }];
+    }
 
     try {
       const documents = yaml.parseAllDocuments(content, {

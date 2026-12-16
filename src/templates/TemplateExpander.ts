@@ -1,9 +1,17 @@
-import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
-import { resolveTemplatePath } from '../utils/templateSecurity';
+import { resolveTemplatePathAsync } from '../utils/templateSecurity';
+import {
+  MAX_YAML_FILE_SIZE_BYTES,
+  readYamlFile,
+} from '../utils/readYamlFile';
 
 type ParameterValues = Record<string, unknown>;
+
+interface ExpansionBudget {
+  estimatedCharacters: number;
+  parameterCharacters: number;
+}
 
 const parameterExpression = /^\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}$/;
 const embeddedParameterExpression = /\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}/g;
@@ -12,6 +20,7 @@ export class TemplateExpander {
   private workspaceRoot: string;
   private readonly workspaceRootExplicit: boolean;
   private readonly maxExpansionDepth = 20;
+  private readonly maxValueDepth = 100;
   private readonly maxExpandedCharacters = 5 * 1024 * 1024;
 
   constructor(workspaceRoot?: string) {
@@ -19,15 +28,47 @@ export class TemplateExpander {
     this.workspaceRootExplicit = workspaceRoot !== undefined;
   }
 
+  private consumeParameterBudget(budget: ExpansionBudget, characters: number): void {
+    budget.parameterCharacters += characters;
+    if (budget.parameterCharacters > this.maxExpandedCharacters) {
+      throw new Error(
+        `Template parameter resolution exceeds the ${this.maxExpandedCharacters}-character budget.`
+      );
+    }
+  }
+
+  private consumeTemplateReferenceBudget(
+    reference: Record<string, unknown>,
+    parameters: ParameterValues,
+    budget: ExpansionBudget
+  ): void {
+    this.consumeBudget(
+      budget,
+      this.estimateResolvedValueSize(reference.template, parameters)
+    );
+    this.consumeBudget(
+      budget,
+      this.estimateResolvedValueSize(reference.parameters, parameters)
+    );
+  }
+
   async expand(filePath: string, content: string): Promise<string> {
     if (!this.workspaceRootExplicit) {
       this.workspaceRoot = path.dirname(path.resolve(filePath));
     }
+    if (Buffer.byteLength(content, 'utf8') > MAX_YAML_FILE_SIZE_BYTES) {
+      throw new Error('YAML file exceeds the 5 MiB scan limit.');
+    }
+    const budget: ExpansionBudget = {
+      estimatedCharacters: 0,
+      parameterCharacters: 0,
+    };
     const expanded = await this.expandFile(
       path.resolve(filePath),
       content,
       {},
-      new Set()
+      new Set(),
+      budget
     );
     let output = yaml.stringify(expanded);
     if (/extends\s*:/.test(content) || /\$\{\{\s*(?:if|each)\b/.test(content)) {
@@ -35,7 +76,7 @@ export class TemplateExpander {
         '# NOTE: This is a syntax-expanded preview. Azure DevOps compile-time if/each branches and extends merging may differ.\n' +
         output;
     }
-    if (output.length > this.maxExpandedCharacters) {
+    if (Buffer.byteLength(output, 'utf8') > this.maxExpandedCharacters) {
       throw new Error(`Expanded template output exceeds ${this.maxExpandedCharacters} characters.`);
     }
     return output;
@@ -45,7 +86,8 @@ export class TemplateExpander {
     filePath: string,
     content: string,
     suppliedParameters: ParameterValues,
-    ancestors: Set<string>
+    ancestors: Set<string>,
+    budget: ExpansionBudget
   ): Promise<unknown> {
     if (ancestors.size > this.maxExpansionDepth) {
       throw new Error(`Template expansion exceeded maximum depth of ${this.maxExpansionDepth}.`);
@@ -71,15 +113,17 @@ export class TemplateExpander {
         .filter((document) => document.contents !== null)
         .map((document) => document.toJS())
     );
-    const parameterValues = this.resolveParameters(root, suppliedParameters);
+    const parameterValues = this.resolveParameters(root, suppliedParameters, budget);
     const nextAncestors = new Set(ancestors).add(normalizedPath);
 
     if (this.isMapping(root) && this.isMapping(root.extends)) {
+      this.consumeTemplateReferenceBudget(root.extends, parameterValues, budget);
       const extendedTemplate = await this.expandTemplateReference(
         root.extends,
         filePath,
         parameterValues,
-        nextAncestors
+        nextAncestors,
+        budget
       );
       if (!this.isMapping(extendedTemplate)) {
         throw new Error(`The extends template in ${filePath} must contain a YAML mapping.`);
@@ -91,7 +135,10 @@ export class TemplateExpander {
         pipeline,
         filePath,
         parameterValues,
-        nextAncestors
+        nextAncestors,
+        budget,
+        new WeakSet<object>(),
+        0
       );
       if (!this.isMapping(expandedPipeline)) {
         throw new Error(`The pipeline in ${filePath} must contain a YAML mapping.`);
@@ -99,7 +146,15 @@ export class TemplateExpander {
       return this.mergeExtendedPipeline(extendedTemplate, expandedPipeline);
     }
 
-    return this.expandValue(root, filePath, parameterValues, nextAncestors);
+    return this.expandValue(
+      root,
+      filePath,
+      parameterValues,
+      nextAncestors,
+      budget,
+      new WeakSet<object>(),
+      0
+    );
   }
 
   private isMapping(value: unknown): value is Record<string, unknown> {
@@ -155,9 +210,17 @@ export class TemplateExpander {
 
   private resolveParameters(
     root: unknown,
-    suppliedParameters: ParameterValues
+    suppliedParameters: ParameterValues,
+    budget: ExpansionBudget
   ): ParameterValues {
     const values: ParameterValues = {};
+    const resolveParameterValue = (value: unknown): unknown => {
+      this.consumeParameterBudget(
+        budget,
+        this.estimateResolvedValueSize(value, values)
+      );
+      return this.resolveValue(value, values);
+    };
     if (root && typeof root === 'object' && !Array.isArray(root)) {
       const definitions = (root as Record<string, unknown>).parameters;
       if (Array.isArray(definitions)) {
@@ -167,7 +230,7 @@ export class TemplateExpander {
           }
           const item = definition as Record<string, unknown>;
           if (typeof item.name === 'string' && 'default' in item) {
-            values[item.name] = this.resolveValue(item.default, values);
+            values[item.name] = resolveParameterValue(item.default);
           }
         }
       } else if (this.isMapping(definitions)) {
@@ -175,13 +238,13 @@ export class TemplateExpander {
           if (!this.isMapping(definition) || !('default' in definition)) {
             continue;
           }
-          values[name] = this.resolveValue(definition.default, values);
+          values[name] = resolveParameterValue(definition.default);
         }
       }
     }
 
     for (const [name, value] of Object.entries(suppliedParameters)) {
-      values[name] = this.resolveValue(value, values);
+      values[name] = resolveParameterValue(value);
     }
     return values;
   }
@@ -191,58 +254,99 @@ export class TemplateExpander {
     filePath: string,
     parameters: ParameterValues,
     ancestors: Set<string>,
+    budget: ExpansionBudget,
+    activeValues: WeakSet<object>,
+    valueDepth: number,
     sectionContext?: string
   ): Promise<unknown> {
+    if (valueDepth > this.maxValueDepth) {
+      throw new Error(
+        `Template YAML exceeds the maximum nesting depth of ${this.maxValueDepth}.`
+      );
+    }
     if (typeof value === 'string') {
-      return this.resolveValue(value, parameters);
+      this.consumeBudget(
+        budget,
+        this.estimateResolvedValueSize(value, parameters)
+      );
+      const resolved = this.resolveValue(value, parameters);
+      return resolved;
     }
     if (Array.isArray(value)) {
-      const expanded: unknown[] = [];
-      for (const item of value) {
-        const result = await this.expandValue(
-          item,
-          filePath,
-          parameters,
-          ancestors,
-          sectionContext
-        );
-        if (Array.isArray(result)) {
-          expanded.push(...result);
-        } else {
-          expanded.push(result);
-        }
+      if (activeValues.has(value)) {
+        throw new Error('Cyclic YAML aliases cannot be expanded.');
       }
-      return expanded;
+      activeValues.add(value);
+      this.consumeBudget(budget, 16);
+      try {
+        const expanded: unknown[] = [];
+        for (const item of value) {
+          const result = await this.expandValue(
+            item,
+            filePath,
+            parameters,
+            ancestors,
+            budget,
+            activeValues,
+            valueDepth + 1,
+            sectionContext
+          );
+          if (Array.isArray(result)) {
+            expanded.push(...result);
+          } else {
+            expanded.push(result);
+          }
+        }
+        return expanded;
+      } finally {
+        activeValues.delete(value);
+      }
     }
     if (!value || typeof value !== 'object') {
+      this.consumeBudget(budget, this.estimateValueSize(value));
       return value;
     }
 
     const objectValue = value as Record<string, unknown>;
-    if (typeof objectValue.template === 'string') {
-      return this.expandTemplateReference(
-        objectValue,
-        filePath,
-        parameters,
-        ancestors,
-        sectionContext
-      );
+    if (activeValues.has(objectValue)) {
+      throw new Error('Cyclic YAML aliases cannot be expanded.');
     }
+    activeValues.add(objectValue);
+    this.consumeBudget(budget, 16);
+    try {
+      if (typeof objectValue.template === 'string') {
+        this.consumeTemplateReferenceBudget(objectValue, parameters, budget);
+        return await this.expandTemplateReference(
+          objectValue,
+          filePath,
+          parameters,
+          ancestors,
+          budget,
+          sectionContext
+        );
+      }
 
-    const expanded: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(objectValue)) {
-      const childSectionContext = ['stages', 'jobs', 'steps', 'variables'].includes(key)
-        ? key
-        : sectionContext;
-      expanded[key] = await this.expandValue(
-        child,
-        filePath,
-        parameters,
-        ancestors,
-        childSectionContext
-      );
+      const expanded: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(objectValue)) {
+        this.consumeBudget(budget, key.length + 8);
+        const childSectionContext = ['stages', 'jobs', 'steps', 'variables'].includes(key)
+          ? key
+          : sectionContext;
+        expanded[key] = await this.expandValue(
+          child,
+          filePath,
+          parameters,
+          ancestors,
+          budget,
+          activeValues,
+          valueDepth + 1,
+          childSectionContext
+        );
+      }
+      return expanded;
+    } finally {
+      activeValues.delete(objectValue);
     }
-    return expanded;
   }
 
   private async expandTemplateReference(
@@ -250,6 +354,7 @@ export class TemplateExpander {
     sourcePath: string,
     parameters: ParameterValues,
     ancestors: Set<string>,
+    budget: ExpansionBudget,
     sectionContext?: string
   ): Promise<unknown> {
     const templatePath = this.resolveValue(reference.template, parameters);
@@ -260,10 +365,14 @@ export class TemplateExpander {
       throw new Error(`Only local template paths can be expanded: ${templatePath}`);
     }
 
-    const resolvedPath = resolveTemplatePath(templatePath, sourcePath, this.workspaceRoot);
+    const resolvedPath = await resolveTemplatePathAsync(
+      templatePath,
+      sourcePath,
+      this.workspaceRoot
+    );
     let templateContent: string;
     try {
-      templateContent = await fs.readFile(resolvedPath, 'utf8');
+      templateContent = await readYamlFile(resolvedPath);
     } catch (error) {
       throw new Error(
         `Could not read template ${templatePath} referenced from ${sourcePath}: ${
@@ -279,7 +388,8 @@ export class TemplateExpander {
       resolvedPath,
       templateContent,
       suppliedParameters,
-      ancestors
+      ancestors,
+      budget
     );
     if (
       sectionContext &&
@@ -302,11 +412,147 @@ export class TemplateExpander {
     return value as ParameterValues;
   }
 
+  private consumeBudget(budget: ExpansionBudget, characters: number): void {
+    budget.estimatedCharacters += characters;
+    if (budget.estimatedCharacters > this.maxExpandedCharacters) {
+      throw new Error(
+        `Template expansion exceeds the ${this.maxExpandedCharacters}-character expansion budget.`
+      );
+    }
+  }
+
+  private estimateResolvedValueSize(
+    value: unknown,
+    parameters: ParameterValues,
+    resolving = new Set<string>(),
+    active = new WeakSet<object>(),
+    valueDepth = 0
+  ): number {
+    if (valueDepth > this.maxValueDepth) {
+      throw new Error(
+        `Template YAML exceeds the maximum nesting depth of ${this.maxValueDepth}.`
+      );
+    }
+    if (typeof value === 'string') {
+      const exactMatch = parameterExpression.exec(value);
+      if (exactMatch && Object.hasOwn(parameters, exactMatch[1])) {
+        const name = exactMatch[1];
+        if (resolving.has(name)) {
+          return value.length + 8;
+        }
+        return this.estimateResolvedValueSize(
+          parameters[name],
+          parameters,
+          new Set(resolving).add(name),
+          active,
+          valueDepth + 1
+        );
+      }
+
+      let estimatedSize = value.length + 8;
+      embeddedParameterExpression.lastIndex = 0;
+      for (const match of value.matchAll(embeddedParameterExpression)) {
+        const name = match[1];
+        if (!Object.hasOwn(parameters, name) || resolving.has(name)) {
+          continue;
+        }
+
+        const parameterValue = parameters[name];
+        const replacementSize = this.estimateResolvedValueSize(
+          parameterValue,
+          parameters,
+          new Set(resolving).add(name),
+          active,
+          valueDepth + 1
+        );
+        const serializedReplacementSize =
+          parameterValue !== null && typeof parameterValue === 'object'
+            ? replacementSize * 6
+            : replacementSize;
+        estimatedSize += serializedReplacementSize - match[0].length;
+      }
+      return Math.max(0, estimatedSize);
+    }
+
+    if (value === null || typeof value !== 'object') {
+      return String(value ?? '').length + 8;
+    }
+    if (active.has(value)) {
+      throw new Error('Cyclic YAML aliases cannot be expanded.');
+    }
+    active.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.reduce(
+          (size, item) =>
+            size + this.estimateResolvedValueSize(
+              item,
+              parameters,
+              resolving,
+              active,
+              valueDepth + 1
+            ) + 8,
+          16
+        );
+      }
+      return Object.entries(value).reduce(
+        (size, [key, child]) =>
+          size + key.length +
+          this.estimateResolvedValueSize(
+            child,
+            parameters,
+            resolving,
+            active,
+            valueDepth + 1
+          ) + 8,
+        16
+      );
+    } finally {
+      active.delete(value);
+    }
+  }
+
+  private estimateValueSize(value: unknown, active = new WeakSet<object>()): number {
+    if (typeof value === 'string') {
+      return value.length + 8;
+    }
+    if (value === null || typeof value !== 'object') {
+      return String(value ?? '').length + 8;
+    }
+    if (active.has(value)) {
+      throw new Error('Cyclic YAML aliases cannot be expanded.');
+    }
+
+    active.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.reduce(
+          (size, item) => size + this.estimateValueSize(item, active) + 8,
+          16
+        );
+      }
+      return Object.entries(value).reduce(
+        (size, [key, child]) =>
+          size + key.length + this.estimateValueSize(child, active) + 8,
+        16
+      );
+    } finally {
+      active.delete(value);
+    }
+  }
+
   private resolveValue(
     value: unknown,
     parameters: ParameterValues,
-    resolving = new Set<string>()
+    resolving = new Set<string>(),
+    active = new WeakSet<object>(),
+    valueDepth = 0
   ): unknown {
+    if (valueDepth > this.maxValueDepth) {
+      throw new Error(
+        `Template YAML exceeds the maximum nesting depth of ${this.maxValueDepth}.`
+      );
+    }
     if (typeof value === 'string') {
       const exactMatch = parameterExpression.exec(value);
       if (exactMatch && Object.hasOwn(parameters, exactMatch[1])) {
@@ -316,7 +562,9 @@ export class TemplateExpander {
         return this.resolveValue(
           parameters[exactMatch[1]],
           parameters,
-          new Set(resolving).add(exactMatch[1])
+          new Set(resolving).add(exactMatch[1]),
+          active,
+          valueDepth + 1
         );
       }
       return value.replace(embeddedParameterExpression, (expression, name: string) => {
@@ -326,23 +574,35 @@ export class TemplateExpander {
         const parameterValue = this.resolveValue(
           parameters[name],
           parameters,
-          new Set(resolving).add(name)
+          new Set(resolving).add(name),
+          active,
+          valueDepth + 1
         );
         return typeof parameterValue === 'string'
           ? parameterValue
           : JSON.stringify(parameterValue);
       });
     }
-    if (Array.isArray(value)) {
-      return value.map((item) => this.resolveValue(item, parameters, resolving));
-    }
     if (value && typeof value === 'object') {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, child]) => [
-          key,
-          this.resolveValue(child, parameters, resolving),
-        ])
-      );
+      if (active.has(value)) {
+        throw new Error('Cyclic YAML aliases cannot be expanded.');
+      }
+      active.add(value);
+      try {
+        if (Array.isArray(value)) {
+          return value.map((item) =>
+            this.resolveValue(item, parameters, resolving, active, valueDepth + 1)
+          );
+        }
+        return Object.fromEntries(
+          Object.entries(value).map(([key, child]) => [
+            key,
+            this.resolveValue(child, parameters, resolving, active, valueDepth + 1),
+          ])
+        );
+      } finally {
+        active.delete(value);
+      }
     }
     return value;
   }

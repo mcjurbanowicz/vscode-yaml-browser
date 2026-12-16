@@ -1,7 +1,11 @@
 import * as path from 'path';
 import * as os from 'os';
 import * as vscode from 'vscode';
-import { isPathWithin, matchesGlob } from './utils/templateSecurity';
+import {
+  isPathWithin,
+  matchesGlob,
+  resolveExistingCanonicalPath,
+} from './utils/templateSecurity';
 
 export interface ExtensionSettings {
   enabled: boolean;
@@ -217,23 +221,46 @@ export class ExtensionSettingsManager {
   resolveCachePath(): string {
     const configuredPath = this.settings.cachePath;
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    let resolvedPath: string;
     if (configuredPath === '~') {
-      return os.homedir();
+      resolvedPath = os.homedir();
+    } else if (configuredPath.startsWith('~/')) {
+      resolvedPath = path.join(os.homedir(), configuredPath.slice(2));
+    } else {
+      resolvedPath = path.isAbsolute(configuredPath)
+        ? path.resolve(configuredPath)
+        : path.resolve(workspaceFolder || os.homedir(), configuredPath);
     }
-    if (configuredPath.startsWith('~/')) {
-      return path.join(os.homedir(), configuredPath.slice(2));
-    }
-    const resolvedPath = path.isAbsolute(configuredPath)
-      ? path.resolve(configuredPath)
-      : path.resolve(workspaceFolder || os.homedir(), configuredPath);
-    const allowedRoot = workspaceFolder || os.homedir();
-    if (!isPathWithin(allowedRoot, resolvedPath) && !isPathWithin(os.homedir(), resolvedPath)) {
+
+    const workspaceRoot = resolveExistingCanonicalPath(
+      workspaceFolder || os.homedir()
+    );
+    const homeRoot = resolveExistingCanonicalPath(os.homedir());
+    const canonicalPath = resolveExistingCanonicalPath(resolvedPath);
+    if (
+      !isPathWithin(workspaceRoot, canonicalPath) &&
+      !isPathWithin(homeRoot, canonicalPath)
+    ) {
       console.warn(`[ADO Inspector] Cache path escapes allowed roots: ${configuredPath}`);
-      return workspaceFolder
-        ? path.join(workspaceFolder, '.ado-cache')
-        : path.join(os.homedir(), '.ado-cache');
+      const workspaceFallback = resolveExistingCanonicalPath(
+        path.join(workspaceRoot, '.ado-cache')
+      );
+      if (
+        isPathWithin(workspaceRoot, workspaceFallback) ||
+        isPathWithin(homeRoot, workspaceFallback)
+      ) {
+        return workspaceFallback;
+      }
+
+      const homeFallback = resolveExistingCanonicalPath(
+        path.join(homeRoot, '.ado-cache')
+      );
+      if (!isPathWithin(homeRoot, homeFallback)) {
+        throw new Error('Could not resolve a safe cache directory.');
+      }
+      return homeFallback;
     }
-    return resolvedPath;
+    return canonicalPath;
   }
 
   async shouldIncludeFile(filePath: string): Promise<boolean> {
@@ -250,7 +277,8 @@ export class ExtensionSettingsManager {
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
     const relativePath = path.relative(workspaceFolder, filePath).replace(/\\/g, '/');
     const matchesInclude = this.settings.includePatterns.some((pattern) =>
-      matchesGlob(fileName, pattern)
+      matchesGlob(relativePath, pattern) ||
+      (!pattern.replace(/\\/g, '/').includes('/') && matchesGlob(fileName, pattern))
     );
     if (!matchesInclude) {
       return false;

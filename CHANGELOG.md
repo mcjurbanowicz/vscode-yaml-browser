@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.19
+- Bound YAML expansion, persistent cache size, and directory scan work; reject cyclic aliases and malformed cache data.
+- Debounced editor parsing and added explicit scan diagnostics, with glob paths consistently relative to the scan root.
+- Use asynchronous canonical path checks for template scanning and expansion.
+
+## 0.0.18
+- Limited YAML file reads to 5 MiB and report a clear error for larger files.
+- Bounded glob matching to 50 path segments and removed production cache console logs.
+- Added regression tests for large files and parameterized template path traversal.
+
 ## 0.0.17
 - Blocked template symlinks that escape the workspace and clarified links for same-named templates.
 - Improved scanner and glob-matching performance.

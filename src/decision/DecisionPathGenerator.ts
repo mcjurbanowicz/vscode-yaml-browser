@@ -213,24 +213,57 @@ function walkExpressions(
   value: unknown,
   visit: (source: string) => void
 ): void {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      walkExpressions(item, visit);
+  const activeObjects = new WeakSet<object>();
+  const pending: Array<
+    | { type: 'value'; value: unknown; exiting?: boolean }
+    | { type: 'expression'; source: string }
+  > = [{ type: 'value', value }];
+  let visitedNodes = 0;
+
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (current.type === 'expression') {
+      visit(current.source);
+      continue;
     }
-    return;
-  }
-  if (!value || typeof value !== 'object') {
-    return;
-  }
-  for (const [key, child] of Object.entries(value)) {
-    if (key === 'condition' && typeof child === 'string') {
-      visit(child);
+
+    const currentValue = current.value;
+    if (!currentValue || typeof currentValue !== 'object') {
+      continue;
     }
-    if (key.startsWith('${{') && conditionalKey(key)?.kind !== 'else' &&
-      conditionalKey(key) !== undefined) {
-      visit(key);
+    if (current.exiting) {
+      activeObjects.delete(currentValue);
+      continue;
     }
-    walkExpressions(child, visit);
+    if (activeObjects.has(currentValue)) {
+      continue;
+    }
+    activeObjects.add(currentValue);
+    visitedNodes++;
+    if (visitedNodes > 100_000) {
+      throw new Error('YAML exceeds the 100,000-node decision analysis limit.');
+    }
+    pending.push({ type: 'value', value: currentValue, exiting: true });
+
+    if (Array.isArray(currentValue)) {
+      for (let index = currentValue.length - 1; index >= 0; index--) {
+        pending.push({ type: 'value', value: currentValue[index] });
+      }
+      continue;
+    }
+
+    const entries = Object.entries(currentValue);
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const [key, child] = entries[index];
+      pending.push({ type: 'value', value: child });
+      if (key.startsWith('${{') && conditionalKey(key)?.kind !== 'else' &&
+        conditionalKey(key) !== undefined) {
+        pending.push({ type: 'expression', source: key });
+      }
+      if (key === 'condition' && typeof child === 'string') {
+        pending.push({ type: 'expression', source: child });
+      }
+    }
   }
 }
 
@@ -390,7 +423,8 @@ export function collectScenarioInputs(content: string): ScenarioInput[] {
   const inputs = new Map<string, ScenarioInput>();
   const expressions: string[] = [];
   for (const document of documents) {
-    const rootInputs = definitionsFrom(document.toJS());
+    const root = document.toJS();
+    const rootInputs = definitionsFrom(root);
     for (const [key, input] of rootInputs) {
       const existing = inputs.get(key);
       if (existing) {
@@ -402,7 +436,7 @@ export function collectScenarioInputs(content: string): ScenarioInput[] {
         inputs.set(key, input);
       }
     }
-    walkExpressions(document.toJS(), (source) => expressions.push(source));
+    walkExpressions(root, (source) => expressions.push(source));
   }
 
   const parsedExpressions: Array<{ source: string; expression: Expression }> = [];

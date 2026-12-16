@@ -1,6 +1,19 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { TemplateReferenceTree } from '../types/templateReference';
+import {
+  TemplateNode,
+  TemplateReference,
+  TemplateReferenceTree,
+  TemplateScanError,
+} from '../types/templateReference';
+import {
+  isPathWithin,
+  resolveExistingCanonicalPath,
+  resolveExistingCanonicalPathAsync,
+} from '../utils/templateSecurity';
+
+const MAX_CACHE_FILE_BYTES = 16 * 1024 * 1024;
+const CACHE_READ_CHUNK_BYTES = 64 * 1024;
 
 export interface CacheEntry {
   fileUri: string;
@@ -35,12 +48,12 @@ export class CachingRegistry {
     maxEntries: number = 1000,
     enabled: boolean = true
   ) {
-    const resolvedCachePath = path.resolve(cachePath);
+    const resolvedCachePath = resolveExistingCanonicalPath(cachePath);
     const pathRoot = path.parse(resolvedCachePath).root;
     if (enabled && resolvedCachePath === pathRoot) {
       throw new Error('Refusing to use a filesystem root as the cache directory.');
     }
-    this.cachePath = cachePath;
+    this.cachePath = resolvedCachePath;
     this.cacheFileName = 'ado-cache.json';
     this.enabled = enabled;
     this.maxSize = maxEntries;
@@ -134,9 +147,6 @@ export class CachingRegistry {
       const removed = this.cache.delete(oldestFileUri);
       if (removed) {
         this.metrics.evictions++;
-        console.log(
-          `[ADO Inspector] Evicted LRU entry: ${oldestFileUri}`
-        );
       }
     }
   }
@@ -160,8 +170,10 @@ export class CachingRegistry {
       return;
     }
 
-    const cacheData = Array.from(this.cache.entries()).map(
-      ([fileUri, entry]) => ({
+    const serializedEntries: string[] = [];
+    let serializedBytes = 2;
+    for (const [fileUri, entry] of this.cache.entries()) {
+      const serializedEntry = JSON.stringify({
         fileUri,
         data: entry.data,
         fileSignatures: entry.fileSignatures,
@@ -169,20 +181,40 @@ export class CachingRegistry {
         timestamp: entry.timestamp,
         accessedAt: entry.accessedAt,
         hitCount: entry.hitCount,
-      })
-    );
+      });
+      serializedBytes += Buffer.byteLength(serializedEntry, 'utf8') +
+        (serializedEntries.length > 0 ? 1 : 0);
+      if (serializedBytes > MAX_CACHE_FILE_BYTES) {
+        throw new Error(
+          `Cache data exceeds the ${MAX_CACHE_FILE_BYTES}-byte persistence limit.`
+        );
+      }
+      serializedEntries.push(serializedEntry);
+    }
 
+    await this.getCacheFilePath();
     await fs.mkdir(this.cachePath, { recursive: true });
 
     await fs.writeFile(
-      path.join(this.cachePath, this.cacheFileName),
-      JSON.stringify(cacheData, null, 2),
+      await this.getCacheFilePath(),
+      `[${serializedEntries.join(',')}]`,
       'utf-8'
     );
+  }
 
-    console.log(
-      `[ADO Inspector] Cache persisted: ${this.cache.size} entries`
+  private async getCacheFilePath(): Promise<string> {
+    const canonicalRoot = await resolveExistingCanonicalPathAsync(this.cachePath);
+    if (path.resolve(canonicalRoot) !== path.resolve(this.cachePath)) {
+      throw new Error('Cache directory path changed after it was validated.');
+    }
+
+    const cacheFilePath = await resolveExistingCanonicalPathAsync(
+      path.join(canonicalRoot, this.cacheFileName)
     );
+    if (!isPathWithin(canonicalRoot, cacheFilePath)) {
+      throw new Error('Cache file path escapes the cache directory.');
+    }
+    return cacheFilePath;
   }
 
   /**
@@ -194,13 +226,15 @@ export class CachingRegistry {
     }
 
     try {
-      const cacheData = await fs.readFile(
-        path.join(this.cachePath, this.cacheFileName),
-        'utf-8'
+      const cacheData = await this.readBoundedCacheFile(
+        await this.getCacheFilePath()
       );
       const entries: unknown = JSON.parse(cacheData);
       if (!Array.isArray(entries)) {
         throw new Error('Cache data must be an array.');
+      }
+      if (entries.length > this.maxSize) {
+        throw new Error(`Cache data exceeds the ${this.maxSize}-entry limit.`);
       }
 
       for (const value of entries) {
@@ -211,7 +245,7 @@ export class CachingRegistry {
         if (
           typeof entry.fileUri !== 'string' ||
           !this.isTemplateReferenceTree(entry.data) ||
-          typeof entry.timestamp !== 'number'
+          !this.isFiniteNumber(entry.timestamp)
         ) {
           continue;
         }
@@ -228,10 +262,12 @@ export class CachingRegistry {
               : undefined,
           timestamp: entry.timestamp,
           accessedAt:
-            typeof entry.accessedAt === 'number'
+            this.isFiniteNumber(entry.accessedAt)
               ? entry.accessedAt
               : entry.timestamp,
-          hitCount: typeof entry.hitCount === 'number' ? entry.hitCount : 0,
+          hitCount: this.isFiniteNumber(entry.hitCount) && entry.hitCount >= 0
+            ? entry.hitCount
+            : 0,
         });
       }
 
@@ -240,9 +276,6 @@ export class CachingRegistry {
       }
 
       this.metrics.currentSize = this.cache.size;
-      console.log(
-        `[ADO Inspector] Cache restored: ${this.cache.size} entries`
-      );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return;
@@ -253,25 +286,154 @@ export class CachingRegistry {
     }
   }
 
+  private async readBoundedCacheFile(filePath: string): Promise<string> {
+    const file = await fs.open(filePath, 'r');
+    try {
+      const { size } = await file.stat();
+      if (size > MAX_CACHE_FILE_BYTES) {
+        throw new Error(`Cache file exceeds the ${MAX_CACHE_FILE_BYTES}-byte limit.`);
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      while (true) {
+        const buffer = Buffer.allocUnsafe(
+          Math.min(CACHE_READ_CHUNK_BYTES, MAX_CACHE_FILE_BYTES - totalBytes + 1)
+        );
+        const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
+        if (bytesRead === 0) {
+          break;
+        }
+        totalBytes += bytesRead;
+        if (totalBytes > MAX_CACHE_FILE_BYTES) {
+          throw new Error(`Cache file exceeds the ${MAX_CACHE_FILE_BYTES}-byte limit.`);
+        }
+        chunks.push(buffer.subarray(0, bytesRead));
+      }
+      return Buffer.concat(chunks, totalBytes).toString('utf8');
+    } finally {
+      await file.close();
+    }
+  }
+
   private isTemplateReferenceTree(value: unknown): value is TemplateReferenceTree {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       return false;
     }
     const tree = value as Partial<TemplateReferenceTree>;
+    if (
+      typeof tree.root !== 'string' ||
+      !this.isTemplateNode(tree.tree) ||
+      !Array.isArray(tree.references) ||
+      tree.references.length > 100_000 ||
+      !tree.references.every((reference) => this.isTemplateReference(reference)) ||
+      !Array.isArray(tree.errors) ||
+      tree.errors.length > 100_000 ||
+      !tree.errors.every((error) => this.isTemplateScanError(error))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isTemplateNode(value: unknown): value is TemplateNode {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    const pending: unknown[] = [value];
+    const visited = new Set<object>();
+    let count = 0;
+    while (pending.length > 0) {
+      const item = pending.pop();
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return false;
+      }
+      if (visited.has(item)) {
+        continue;
+      }
+      visited.add(item);
+      count++;
+      if (count > 100_000) {
+        return false;
+      }
+
+      const node = item as Partial<TemplateNode>;
+      if (
+        typeof node.path !== 'string' ||
+        !this.isFiniteNumber(node.depth) ||
+        node.depth < 0 ||
+        !Array.isArray(node.children) ||
+        !this.isRecordOrNull(node.parameters) ||
+        !this.isFiniteNumber(node.referencedLine) ||
+        node.referencedLine < 0 ||
+        typeof node.isRoot !== 'boolean' ||
+        (node.relationship !== undefined &&
+          node.relationship !== 'references' &&
+          node.relationship !== 'referenced-by')
+      ) {
+        return false;
+      }
+      pending.push(...node.children);
+    }
+    return true;
+  }
+
+  private isTemplateReference(value: unknown): value is TemplateReference {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    const reference = value as Partial<TemplateReference>;
     return (
-      typeof tree.root === 'string' &&
-      Boolean(tree.tree) &&
-      Array.isArray(tree.references) &&
-      Array.isArray(tree.errors)
+      typeof reference.sourceFile === 'string' &&
+      this.isPositiveInteger(reference.line) &&
+      this.isPositiveInteger(reference.column) &&
+      typeof reference.path === 'string' &&
+      this.isRecordOrNull(reference.parameters) &&
+      this.isFiniteNumber(reference.depth) &&
+      reference.depth >= 0 &&
+      typeof reference.id === 'string'
     );
+  }
+
+  private isTemplateScanError(value: unknown): value is TemplateScanError {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    const error = value as Partial<TemplateScanError>;
+    return (
+      typeof error.file === 'string' &&
+      this.isPositiveInteger(error.line) &&
+      this.isPositiveInteger(error.column) &&
+      typeof error.message === 'string' &&
+      (error.type === 'error' || error.type === 'warning' || error.type === 'info')
+    );
+  }
+
+  private isRecordOrNull(value: unknown): value is Record<string, unknown> | null {
+    return value === null ||
+      (typeof value === 'object' && !Array.isArray(value));
+  }
+
+  private isFiniteNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
+  }
+
+  private isPositiveInteger(value: unknown): value is number {
+    return typeof value === 'number' &&
+      Number.isInteger(value) &&
+      Number.isFinite(value) &&
+      value > 0;
   }
 
   private isSignatureMap(value: unknown): value is Record<string, number> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       return false;
     }
+    if (Object.keys(value).length > 100_000) {
+      return false;
+    }
     return Object.values(value as Record<string, unknown>).every(
-      (signature) => typeof signature === 'number'
+      (signature) => this.isFiniteNumber(signature)
     );
   }
 
@@ -288,7 +450,6 @@ export class CachingRegistry {
       maxSize: this.maxSize,
       currentSize: 0,
     };
-    console.log(`[ADO Inspector] Cache cleared`);
   }
 
   /**

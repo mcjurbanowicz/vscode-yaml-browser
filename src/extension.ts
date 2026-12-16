@@ -46,6 +46,7 @@ export class ADOYAMLInspectorExtension {
   private scanResults: ScanResult[] = [];
   private scanDiagnostics = new Map<string, vscode.Diagnostic[]>();
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly documentChangeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(extensionContext: vscode.ExtensionContext) {
     this.extensionContext = extensionContext;
@@ -216,6 +217,14 @@ export class ADOYAMLInspectorExtension {
         (event) => this.onTextDocumentChange(event)
       )
     );
+    this.disposables.push({
+      dispose: () => {
+        for (const timer of this.documentChangeTimers.values()) {
+          clearTimeout(timer);
+        }
+        this.documentChangeTimers.clear();
+      },
+    });
 
     this.disposables.push(
       vscode.workspace.onDidSaveTextDocument(
@@ -558,10 +567,21 @@ export class ADOYAMLInspectorExtension {
   private onTextDocumentChange(event: vscode.TextDocumentChangeEvent): void {
     const document = event.document;
     if (document.languageId === 'yaml') {
-      this.validateDocument(document);
-      if (vscode.window.activeTextEditor?.document.uri.toString() === document.uri.toString()) {
-        this.updateTreeForActiveDocument();
+      const key = document.uri.toString();
+      const existingTimer = this.documentChangeTimers.get(key);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
       }
+      this.documentChangeTimers.set(key, setTimeout(() => {
+        this.documentChangeTimers.delete(key);
+        if (document.isClosed) {
+          return;
+        }
+        this.validateDocument(document);
+        if (vscode.window.activeTextEditor?.document.uri.toString() === key) {
+          this.updateTreeForActiveDocument();
+        }
+      }, 200));
     }
   }
 

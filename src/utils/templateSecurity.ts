@@ -1,18 +1,44 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import * as fsPromises from 'fs/promises';
+
+const MAX_GLOB_DEPTH = 50;
 
 export function isPathWithin(rootPath: string, candidatePath: string): boolean {
   const relative = path.relative(path.resolve(rootPath), path.resolve(candidatePath));
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-function resolveExistingCanonicalPath(candidatePath: string): string {
+export function resolveExistingCanonicalPath(candidatePath: string): string {
   let current = path.resolve(candidatePath);
   const suffix: string[] = [];
 
   while (true) {
     try {
       return path.join(fs.realpathSync.native(current), ...suffix);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        throw error;
+      }
+      suffix.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export async function resolveExistingCanonicalPathAsync(
+  candidatePath: string
+): Promise<string> {
+  let current = path.resolve(candidatePath);
+  const suffix: string[] = [];
+
+  while (true) {
+    try {
+      return path.join(await fsPromises.realpath(current), ...suffix);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error;
@@ -35,14 +61,56 @@ export function assertWorkspacePath(filePath: string, workspaceRoot: string): vo
   }
 }
 
+export async function assertWorkspacePathAsync(
+  filePath: string,
+  workspaceRoot: string
+): Promise<void> {
+  const canonicalRoot = await resolveExistingCanonicalPathAsync(workspaceRoot);
+  const canonicalCandidate = await resolveExistingCanonicalPathAsync(filePath);
+  if (!isPathWithin(canonicalRoot, canonicalCandidate)) {
+    throw new Error(`Template path escapes the workspace: ${filePath}`);
+  }
+}
+
 export function resolveTemplatePath(
   templatePath: string,
   sourceFile: string,
   workspaceRoot: string
 ): string {
+  const { root, resolved } = resolveTemplatePathLexically(
+    templatePath,
+    sourceFile,
+    workspaceRoot
+  );
+  assertWorkspacePath(resolved, root);
+  return resolved;
+}
+
+export async function resolveTemplatePathAsync(
+  templatePath: string,
+  sourceFile: string,
+  workspaceRoot: string
+): Promise<string> {
+  const { root, resolved } = resolveTemplatePathLexically(
+    templatePath,
+    sourceFile,
+    workspaceRoot
+  );
+  const canonicalRoot = await resolveExistingCanonicalPathAsync(root);
+  const canonicalCandidate = await resolveExistingCanonicalPathAsync(resolved);
+  if (!isPathWithin(canonicalRoot, canonicalCandidate)) {
+    throw new Error(`Template path escapes the workspace: ${templatePath}`);
+  }
+  return resolved;
+}
+
+function resolveTemplatePathLexically(
+  templatePath: string,
+  sourceFile: string,
+  workspaceRoot: string
+): { root: string; resolved: string } {
   const root = path.resolve(workspaceRoot);
   const source = path.resolve(sourceFile);
-
   let resolved: string;
   if (templatePath.startsWith('/') || templatePath.startsWith('\\')) {
     resolved = path.resolve(root, templatePath.replace(/^[/\\]+/, ''));
@@ -51,12 +119,10 @@ export function resolveTemplatePath(
   } else {
     resolved = path.resolve(path.dirname(source), templatePath);
   }
-
   if (!isPathWithin(root, resolved)) {
     throw new Error(`Template path escapes the workspace: ${templatePath}`);
   }
-  assertWorkspacePath(resolved, root);
-  return resolved;
+  return { root, resolved };
 }
 
 export function matchesGlob(value: string, pattern: string): boolean {
@@ -65,71 +131,56 @@ export function matchesGlob(value: string, pattern: string): boolean {
 
   const parts = normalizedPattern.split('/');
   const valueParts = normalizedValue.split('/');
-  const memo = new Map<string, boolean>();
-
-  function match(patternIndex: number, valueIndex: number): boolean {
-    const key = `${patternIndex}:${valueIndex}`;
-    if (memo.has(key)) {
-      return memo.get(key)!;
-    }
-    if (patternIndex === parts.length) {
-      const result = valueIndex === valueParts.length;
-      memo.set(key, result);
-      return result;
-    }
-
-    const part = parts[patternIndex];
-    if (part === '**') {
-      for (let next = valueIndex; next <= valueParts.length; next++) {
-        if (match(patternIndex + 1, next)) {
-          memo.set(key, true);
-          return true;
-        }
-      }
-      memo.set(key, false);
-      return false;
-    }
-
-    if (valueIndex >= valueParts.length) {
-      memo.set(key, false);
-      return false;
-    }
-
-    if (matchText(valueParts[valueIndex], part)) {
-      const result = match(patternIndex + 1, valueIndex + 1);
-      memo.set(key, result);
-      return result;
-    }
-    memo.set(key, false);
+  if (parts.length > MAX_GLOB_DEPTH || valueParts.length > MAX_GLOB_DEPTH) {
     return false;
   }
 
-  return match(0, 0);
+  let matches = new Array<boolean>(valueParts.length + 1).fill(false);
+  matches[0] = true;
+
+  for (const part of parts) {
+    const nextMatches = new Array<boolean>(valueParts.length + 1).fill(false);
+    if (part === '**') {
+      nextMatches[0] = matches[0];
+      for (let valueIndex = 1; valueIndex <= valueParts.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex] || nextMatches[valueIndex - 1];
+      }
+    } else {
+      for (let valueIndex = 1; valueIndex <= valueParts.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex - 1] &&
+          matchText(valueParts[valueIndex - 1], part);
+      }
+    }
+    matches = nextMatches;
+  }
+
+  return matches[valueParts.length];
 }
 
 function matchText(value: string, pattern: string): boolean {
-  const memo = new Map<string, boolean>();
-  function match(patternIndex: number, valueIndex: number): boolean {
-    const key = `${patternIndex}:${valueIndex}`;
-    if (memo.has(key)) {
-      return memo.get(key)!;
+  let matches = new Array<boolean>(value.length + 1).fill(false);
+  matches[0] = true;
+
+  for (let patternIndex = 0; patternIndex < pattern.length; patternIndex++) {
+    const character = pattern[patternIndex];
+    const nextMatches = new Array<boolean>(value.length + 1).fill(false);
+    if (character === '*') {
+      nextMatches[0] = matches[0];
+      for (let valueIndex = 1; valueIndex <= value.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex] || nextMatches[valueIndex - 1];
+      }
+    } else {
+      for (let valueIndex = 1; valueIndex <= value.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex - 1] &&
+          (character === '?' || character === value[valueIndex - 1]);
+      }
     }
-    if (patternIndex === pattern.length) {
-      const result = valueIndex === value.length;
-      memo.set(key, result);
-      return result;
-    }
-    if (pattern[patternIndex] === '*') {
-      const result = match(patternIndex + 1, valueIndex) ||
-        (valueIndex < value.length && match(patternIndex, valueIndex + 1));
-      memo.set(key, result);
-      return result;
-    }
-    const result = valueIndex < value.length &&
-      (pattern[patternIndex] === '?' || pattern[patternIndex] === value[valueIndex]) &&
-      match(patternIndex + 1, valueIndex + 1);
-    memo.set(key, result);
-    return result;
+    matches = nextMatches;
   }
-  return match(0, 0);
+
+  return matches[value.length];
 }

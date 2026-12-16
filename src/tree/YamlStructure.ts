@@ -1,4 +1,5 @@
 import { parseAllDocuments, Pair, Scalar, YAMLMap, YAMLSeq } from 'yaml';
+import { MAX_YAML_FILE_SIZE_BYTES } from '../utils/readYamlFile';
 
 export interface YamlStructureOptions {
   showConditions: boolean;
@@ -313,6 +314,9 @@ export function buildYamlStructure(
   content: string,
   options: YamlStructureOptions
 ): YamlStructureNode[] {
+  if (Buffer.byteLength(content, 'utf8') > MAX_YAML_FILE_SIZE_BYTES) {
+    return [];
+  }
   const documents = parseAllDocuments(content);
   const validDocuments: Array<{ index: number; contents: YAMLMap }> = [];
   documents.forEach((document, index) => {

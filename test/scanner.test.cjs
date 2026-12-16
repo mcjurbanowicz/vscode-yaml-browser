@@ -194,6 +194,35 @@ test('expands nested stage, job, and step templates with parameters', async (t) 
   assert.equal(result.includes('template:'), false);
 });
 
+test('rejects template parameter paths that escape the workspace', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-expand-security-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+
+  const pipelinePath = path.join(fixtureRoot, 'pipeline.yml');
+  const pipeline = [
+    'steps:',
+    '  - template: templates/wrapper.yml',
+    '    parameters:',
+    '      templatePath: ../../outside.yml',
+  ].join('\n');
+  await fs.mkdir(path.join(fixtureRoot, 'templates'));
+  await fs.writeFile(
+    path.join(fixtureRoot, 'templates', 'wrapper.yml'),
+    [
+      'parameters:',
+      '  - name: templatePath',
+      '    default: safe.yml',
+      'steps:',
+      '  - template: ${{ parameters.templatePath }}',
+    ].join('\n')
+  );
+
+  await assert.rejects(
+    new TemplateExpander().expand(pipelinePath, pipeline),
+    /escapes the workspace/
+  );
+});
+
 test('expands conditional template references from multi-document templates', async (t) => {
   const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-expand-'));
   t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
@@ -322,6 +351,24 @@ test('scans nested template references and respects maxDepth', async (t) => {
   assert.equal(shallowResult.tree.tree.children[0].children.length, 0);
 });
 
+test('reports an error instead of loading YAML files larger than 5 MiB', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-large-'));
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+  await fs.writeFile(
+    path.join(fixtureRoot, 'large.yml'),
+    Buffer.alloc(5 * 1024 * 1024 + 1, 0x20)
+  );
+
+  const result = await new TemplateScanner(
+    new CachingRegistry(cacheDirectory, 100, true),
+    fixtureRoot
+  ).scan('large.yml', config);
+
+  assert.match(result.errors[0].message, /exceeds the 5 MiB scan limit/);
+});
+
 test('expands extends templates into the pipeline root', async (t) => {
   const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-extends-'));
   t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
@@ -365,6 +412,23 @@ test('expands extends templates into the pipeline root', async (t) => {
     pipelineOnly: 'enabled',
   });
   assert.equal(expanded.trigger, 'main');
+});
+
+test('rejects oversized referenced templates during expansion', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-expand-large-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  await fs.writeFile(
+    path.join(fixtureRoot, 'large.yml'),
+    Buffer.alloc(5 * 1024 * 1024 + 1, 0x20)
+  );
+
+  await assert.rejects(
+    new TemplateExpander().expand(
+      path.join(fixtureRoot, 'pipeline.yml'),
+      'steps:\n  - template: large.yml\n'
+    ),
+    /exceeds the 5 MiB scan limit/
+  );
 });
 
 test('invalidates cached trees when a nested template changes', async (t) => {
@@ -784,6 +848,10 @@ test('matches include and exclude settings with bounded glob matching', () => {
   assert.equal(matchesGlob('build.yml', '*.yml'), true);
   assert.equal(matchesGlob('nested/build.yml', '**/node_modules/**'), false);
   assert.equal(matchesGlob('nested/node_modules/build.yml', '**/node_modules/**'), true);
+  assert.equal(matchesGlob(Array(50).fill('nested').join('/'), '**'), true);
+  assert.equal(matchesGlob(Array(51).fill('nested').join('/'), '**'), false);
+  assert.equal(matchesGlob('a'.repeat(2048), '*'), true);
+  assert.equal(matchesGlob('😀.yml', '😀.yml'), true);
 });
 
 test('rejects a filesystem root as the cache directory', () => {
@@ -834,4 +902,130 @@ test('labels stage, job, and step template references by filename with a distinc
     templateNodes[1].offset,
     content.indexOf('template: stages/conditional-stage.yml')
   );
+});
+
+test('bounds template expansion and rejects cyclic YAML aliases', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cycle-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+
+  await assert.rejects(
+    new TemplateExpander().expand(
+      path.join(fixtureRoot, 'pipeline.yml'),
+      'steps: &steps\n  - script: echo safe\n  - *steps\n'
+    ),
+    /Cyclic YAML aliases/
+  );
+
+  const repeatedParameter = Array(1_000).fill('${{ parameters.payload }}').join('');
+  const content = [
+    'parameters:',
+    '  - name: payload',
+    `    default: "${'x'.repeat(6_000)}"`,
+    'steps:',
+    `  - script: "${repeatedParameter}"`,
+  ].join('\n');
+  await assert.rejects(
+    new TemplateExpander().expand(path.join(fixtureRoot, 'large.yml'), content),
+    /expansion budget/
+  );
+});
+
+test('handles cyclic YAML aliases while scanning references and decision inputs', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cycle-'));
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+
+  const content = [
+    'steps: &steps',
+    '  - script: echo safe',
+    '  - *steps',
+  ].join('\n');
+  await fs.writeFile(path.join(fixtureRoot, 'main.yml'), content);
+  const result = await new TemplateScanner(
+    new CachingRegistry(cacheDirectory, 100, true),
+    fixtureRoot
+  ).scan('main.yml', config);
+  assert.equal(result.errors.length, 0);
+  assert.deepEqual(result.tree.references, []);
+  assert.deepEqual(collectScenarioInputs(content), []);
+});
+
+test('applies include patterns relative to the scan root and reports directory errors', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-directory-'));
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+
+  await fs.mkdir(path.join(fixtureRoot, 'nested'), { recursive: true });
+  await fs.writeFile(path.join(fixtureRoot, 'nested', 'include.yml'), 'steps: []\n');
+  await fs.writeFile(path.join(fixtureRoot, 'nested', 'ignore.yml'), 'steps: []\n');
+  const scanner = new TemplateScanner(
+    new CachingRegistry(cacheDirectory, 100, true),
+    fixtureRoot
+  );
+  const results = await scanner.scanDirectory(fixtureRoot, {
+    ...config,
+    includePatterns: ['nested/include.yml'],
+  });
+  assert.deepEqual(
+    results.map((result) => path.basename(result.tree.root)),
+    ['include.yml']
+  );
+
+  const missingDirectory = await scanner.scanDirectory(
+    path.join(fixtureRoot, 'missing'),
+    config
+  );
+  assert.match(missingDirectory[0].errors[0].message, /Failed to scan directory/);
+});
+
+test('rejects oversized open YAML buffers before parsing', () => {
+  const diagnostics = new YamlValidator().validate(
+    `steps: []\n#${'x'.repeat(5 * 1024 * 1024)}`,
+    'large.yml'
+  );
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].code, 'FILE_TOO_LARGE');
+});
+
+test('ignores malformed cache trees during restore', async (t) => {
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+  await fs.writeFile(
+    path.join(cacheDirectory, 'ado-cache.json'),
+    JSON.stringify([{
+      fileUri: 'pipeline.yml',
+      data: {
+        root: 'pipeline.yml',
+        tree: {
+          path: 'pipeline.yml',
+          depth: 0,
+          isRoot: true,
+          children: 'invalid',
+          parameters: null,
+          referencedLine: 0,
+        },
+        references: [],
+        errors: [],
+      },
+      timestamp: Date.now(),
+    }])
+  );
+
+  const cache = new CachingRegistry(cacheDirectory, 10, true);
+  await cache.restoreFromDisk();
+  assert.equal(cache.size(), 0);
+});
+
+test('does not load persistent cache files larger than 16 MiB', async (t) => {
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+  const cacheFile = path.join(cacheDirectory, 'ado-cache.json');
+  await fs.writeFile(cacheFile, '');
+  await fs.truncate(cacheFile, 16 * 1024 * 1024 + 1);
+
+  const cache = new CachingRegistry(cacheDirectory, 10, true);
+  await cache.restoreFromDisk();
+  assert.equal(cache.size(), 0);
 });

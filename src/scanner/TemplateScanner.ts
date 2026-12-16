@@ -1,18 +1,40 @@
 import * as fs from 'fs/promises';
+import type { Dirent } from 'fs';
 import * as path from 'path';
 import * as yaml from 'yaml';
 import { CachingRegistry } from '../caching/CachingRegistry';
 import {
-  assertWorkspacePath,
+  assertWorkspacePathAsync,
   matchesGlob,
-  resolveTemplatePath,
+  resolveTemplatePathAsync,
 } from '../utils/templateSecurity';
+import { readYamlFile } from '../utils/readYamlFile';
 import {
   TemplateReferenceTree,
   TemplateNode,
   TemplateReference,
   TemplateScanError,
 } from '../types/templateReference';
+
+const MAX_DIRECTORY_ENTRIES = 20_000;
+const MAX_DIRECTORY_DEPTH = 50;
+const MAX_TEMPLATE_FILES_PER_SCAN = 5_000;
+const MAX_TEMPLATE_REFERENCES_PER_SCAN = 50_000;
+const MAX_YAML_NODES_PER_FILE = 100_000;
+const DIRECTORY_SCAN_CONCURRENCY = 8;
+
+interface ScanContext {
+  parsedFileCache: Map<
+    string,
+    Promise<{ content: string; documents: unknown[]; errors: TemplateScanError[] }>
+  >;
+  scanResultCache: Map<string, TemplateReferenceTree>;
+}
+
+interface ScanBudget {
+  filesScanned: number;
+  referencesScanned: number;
+}
 
 export interface ScanConfig {
   maxDepth: number;
@@ -33,11 +55,6 @@ export interface ScanResult {
 export class TemplateScanner {
   private readonly cache: CachingRegistry;
   private readonly workspaceRoot: string;
-  private readonly parsedFileCache = new Map<
-    string,
-    Promise<{ content: string; documents: unknown[]; errors: TemplateScanError[] }>
-  >();
-  private readonly scanResultCache = new Map<string, TemplateReferenceTree>();
 
   constructor(cache: CachingRegistry, workspaceRoot: string) {
     this.cache = cache;
@@ -54,10 +71,13 @@ export class TemplateScanner {
     filePath: string,
     config: ScanConfig
   ): Promise<ScanResult> {
-    this.parsedFileCache.clear();
-    this.scanResultCache.clear();
     const fullPath = path.resolve(this.workspaceRoot, filePath);
     const configurationSignature = this.getConfigurationSignature(config);
+    const context: ScanContext = {
+      parsedFileCache: new Map(),
+      scanResultCache: new Map(),
+    };
+    const budget: ScanBudget = { filesScanned: 0, referencesScanned: 0 };
 
     // Check cache first
     const cachedEntry = this.cache.getEntry(fullPath);
@@ -80,7 +100,14 @@ export class TemplateScanner {
 
     // Not in cache, need to build
     try {
-      const result = await this.scanFile(fullPath, config);
+      const result = await this.scanFile(
+        fullPath,
+        config,
+        0,
+        new Set(),
+        context,
+        budget
+      );
       if (result.errors.length > 0) {
         // Don't cache if there were errors
         return { tree: result, errors: result.errors };
@@ -177,17 +204,18 @@ export class TemplateScanner {
   }
 
   private getParsedFile(
-    fullPath: string
+    fullPath: string,
+    context: ScanContext
   ): Promise<{ content: string; documents: unknown[]; errors: TemplateScanError[] }> {
     const canonicalPath = path.resolve(fullPath);
-    const cached = this.parsedFileCache.get(canonicalPath);
+    const cached = context.parsedFileCache.get(canonicalPath);
     if (cached) {
       return cached;
     }
 
     const parsed = (async () => {
-      assertWorkspacePath(fullPath, this.workspaceRoot);
-      const content = await fs.readFile(fullPath, 'utf-8');
+      await assertWorkspacePathAsync(fullPath, this.workspaceRoot);
+      const content = await readYamlFile(fullPath);
       const documents: unknown[] = [];
       const errors: TemplateScanError[] = [];
       const parsedDocuments = yaml.parseAllDocuments(content, {
@@ -208,7 +236,7 @@ export class TemplateScanner {
       }
       return { content, documents, errors };
     })();
-    this.parsedFileCache.set(canonicalPath, parsed);
+    context.parsedFileCache.set(canonicalPath, parsed);
     return parsed;
   }
 
@@ -218,16 +246,25 @@ export class TemplateScanner {
   private async scanFile(
     filePath: string,
     config: ScanConfig,
-    currentDepth: number = 0,
-    ancestors: Set<string> = new Set<string>()
+    currentDepth: number,
+    ancestors: Set<string>,
+    context: ScanContext,
+    budget: ScanBudget
   ): Promise<TemplateReferenceTree> {
     const fullPath = path.resolve(this.workspaceRoot, filePath);
+    budget.filesScanned++;
+    if (budget.filesScanned > MAX_TEMPLATE_FILES_PER_SCAN) {
+      return this.createErrorResult(
+        fullPath,
+        `Template scan exceeded the ${MAX_TEMPLATE_FILES_PER_SCAN}-file limit.`
+      ).tree;
+    }
     const cacheKey = JSON.stringify([
       fullPath,
       currentDepth,
       this.getConfigurationSignature(config),
     ]);
-    const cachedResult = this.scanResultCache.get(cacheKey);
+    const cachedResult = context.scanResultCache.get(cacheKey);
     if (cachedResult) {
       return structuredClone(cachedResult);
     }
@@ -236,10 +273,12 @@ export class TemplateScanner {
       fullPath,
       config,
       currentDepth,
-      ancestors
+      ancestors,
+      context,
+      budget
     );
     if (result.errors.length === 0) {
-      this.scanResultCache.set(cacheKey, result);
+      context.scanResultCache.set(cacheKey, result);
       return structuredClone(result);
     }
     return result;
@@ -249,14 +288,16 @@ export class TemplateScanner {
     filePath: string,
     config: ScanConfig,
     currentDepth: number,
-    ancestors: Set<string>
+    ancestors: Set<string>,
+    context: ScanContext,
+    budget: ScanBudget
   ): Promise<TemplateReferenceTree> {
     const fullPath = path.resolve(this.workspaceRoot, filePath);
     let content: string;
     let documents: unknown[];
     const errors: TemplateScanError[] = [];
     try {
-      const parsed = await this.getParsedFile(fullPath);
+      const parsed = await this.getParsedFile(fullPath, context);
       content = parsed.content;
       documents = parsed.documents;
       errors.push(...parsed.errors);
@@ -301,17 +342,30 @@ export class TemplateScanner {
       parameters: this.extractParameters(documents[0]),
       referencedLine: 0,
     };
-    const templateReferences = documents.flatMap((document) =>
-      this.findTemplateReferences(
+    const templateReferences: TemplateReference[] = [];
+    for (const document of documents) {
+      templateReferences.push(...await this.findTemplateReferences(
         document,
         fullPath,
         currentDepth,
         content
-      )
-    );
+      ));
+    }
     const currentAncestors = new Set(ancestors).add(fullPath);
 
     for (const reference of [...templateReferences]) {
+      if (budget.referencesScanned >= MAX_TEMPLATE_REFERENCES_PER_SCAN) {
+        errors.push({
+          file: fullPath,
+          line: reference.line,
+          column: reference.column,
+          message:
+            `Template scan exceeded the ${MAX_TEMPLATE_REFERENCES_PER_SCAN}-reference limit.`,
+          type: 'error',
+        });
+        break;
+      }
+      budget.referencesScanned++;
       if (currentDepth >= config.maxDepth) {
         continue;
       }
@@ -330,7 +384,9 @@ export class TemplateScanner {
         reference.path,
         config,
         currentDepth + 1,
-        currentAncestors
+        currentAncestors,
+        context,
+        budget
       );
       childResult.tree.depth = currentDepth + 1;
       childResult.tree.isRoot = false;
@@ -364,61 +420,83 @@ export class TemplateScanner {
   /**
    * Find all template references in a YAML document.
    */
-  private findTemplateReferences(
+  private async findTemplateReferences(
     doc: unknown,
     filePath: string,
     currentDepth: number,
     sourceContent: string
-  ): TemplateReference[] {
+  ): Promise<TemplateReference[]> {
     const references: TemplateReference[] = [];
     const lines = sourceContent.split(/\r?\n/);
     let searchFromLine = 0;
+    const activeObjects = new WeakSet<object>();
+    const pending: Array<{ value: unknown; exiting: boolean }> = [
+      { value: doc, exiting: false },
+    ];
+    let visitedNodes = 0;
 
-    const visit = (value: unknown): void => {
-      if (Array.isArray(value)) {
-        value.forEach(visit);
-        return;
-      }
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      const value = current.value;
       if (!value || typeof value !== 'object') {
-        return;
+        continue;
       }
-
-      const objectValue = value as Record<string, unknown>;
-      const templatePath = objectValue.template;
-      if (
-        typeof templatePath === 'string' &&
-        !templatePath.includes('@') &&
-        !templatePath.includes('${{') &&
-        !templatePath.includes('$(')
-      ) {
-        const resolvedPath = this.resolveTemplatePath(
-          templatePath,
-          filePath,
-          currentDepth
+      if (current.exiting) {
+        activeObjects.delete(value);
+        continue;
+      }
+      if (activeObjects.has(value)) {
+        continue;
+      }
+      activeObjects.add(value);
+      visitedNodes++;
+      if (visitedNodes > MAX_YAML_NODES_PER_FILE) {
+        throw new Error(
+          `YAML file exceeds the ${MAX_YAML_NODES_PER_FILE}-node scan limit.`
         );
-        const location = this.findTemplateLocation(lines, templatePath, searchFromLine);
-        if (location) {
-          searchFromLine = location.line;
-        }
-        references.push({
-          sourceFile: filePath,
-          line: location?.line ?? 1,
-          column: location?.column ?? 1,
-          path: resolvedPath,
-          parameters: this.extractParametersFromContext(objectValue),
-          depth: currentDepth + 1,
-          id: `${filePath}|${currentDepth + 1}|${resolvedPath}`,
-        });
       }
+      pending.push({ value, exiting: true });
 
-      for (const [key, child] of Object.entries(objectValue)) {
-        if (key !== 'template') {
-          visit(child);
+      if (Array.isArray(value)) {
+        for (let index = value.length - 1; index >= 0; index--) {
+          pending.push({ value: value[index], exiting: false });
+        }
+      } else {
+        const objectValue = value as Record<string, unknown>;
+        const templatePath = objectValue.template;
+        if (
+          typeof templatePath === 'string' &&
+          !templatePath.includes('@') &&
+          !templatePath.includes('${{') &&
+          !templatePath.includes('$(')
+        ) {
+          const resolvedPath = await resolveTemplatePathAsync(
+            templatePath,
+            filePath,
+            this.workspaceRoot
+          );
+          const location = this.findTemplateLocation(lines, templatePath, searchFromLine);
+          if (location) {
+            searchFromLine = location.line;
+          }
+          references.push({
+            sourceFile: filePath,
+            line: location?.line ?? 1,
+            column: location?.column ?? 1,
+            path: resolvedPath,
+            parameters: this.extractParametersFromContext(objectValue),
+            depth: currentDepth + 1,
+            id: `${filePath}|${currentDepth + 1}|${resolvedPath}`,
+          });
+        }
+
+        const children = Object.entries(objectValue)
+          .filter(([key]) => key !== 'template');
+        for (let index = children.length - 1; index >= 0; index--) {
+          pending.push({ value: children[index][1], exiting: false });
         }
       }
-    };
-
-    visit(doc);
+    }
 
     return references;
   }
@@ -471,7 +549,11 @@ export class TemplateScanner {
       Object.assign(params, docObj.parameters);
     }
 
-    return Object.keys(params).length > 0 ? params : null;
+    if (Object.keys(params).length === 0) {
+      return null;
+    }
+    this.assertAcyclic(params);
+    return params;
   }
 
   /**
@@ -489,6 +571,7 @@ export class TemplateScanner {
     }
 
     if (!Array.isArray(rawParameters)) {
+      this.assertAcyclic(rawParameters);
       return rawParameters as Record<string, unknown>;
     }
 
@@ -501,18 +584,43 @@ export class TemplateScanner {
         }
       }
     }
+    this.assertAcyclic(params);
     return params;
   }
 
-  /**
-   * Resolve a template path relative to the workspace root.
-   */
-  private resolveTemplatePath(
-    templatePath: string,
-    sourceFile: string,
-    _depth: number
-  ): string {
-    return resolveTemplatePath(templatePath, sourceFile, this.workspaceRoot);
+  private assertAcyclic(value: unknown): void {
+    const active = new WeakSet<object>();
+    const visited = new WeakSet<object>();
+    const pending: Array<{ value: unknown; exiting: boolean }> = [
+      { value, exiting: false },
+    ];
+
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (!current.value || typeof current.value !== 'object') {
+        continue;
+      }
+      if (current.exiting) {
+        active.delete(current.value);
+        visited.add(current.value);
+        continue;
+      }
+      if (active.has(current.value)) {
+        throw new Error('Cyclic YAML aliases cannot be cached as template parameters.');
+      }
+      if (visited.has(current.value)) {
+        continue;
+      }
+
+      active.add(current.value);
+      pending.push({ value: current.value, exiting: true });
+      const children = Array.isArray(current.value)
+        ? current.value
+        : Object.values(current.value);
+      for (const child of children) {
+        pending.push({ value: child, exiting: false });
+      }
+    }
   }
 
   /**
@@ -522,38 +630,120 @@ export class TemplateScanner {
     rootPath: string,
     config: ScanConfig
   ): Promise<ScanResult[]> {
-    const results: ScanResult[] = [];
+    const scanFiles: string[] = [];
+    const scanErrors: ScanResult[] = [];
+    const scanRoot = path.resolve(rootPath);
+    const directories = [{ directory: scanRoot, depth: 0 }];
+    let visitedEntries = 0;
 
-    try {
-      const entries = await fs.readdir(rootPath, { withFileTypes: true });
+    while (directories.length > 0) {
+      const current = directories.pop()!;
+      let entries: Dirent[];
+      try {
+        entries = await fs.readdir(current.directory, { withFileTypes: true });
+      } catch (error) {
+        scanErrors.push(this.createErrorResult(
+          current.directory,
+          `Failed to scan directory: ${error instanceof Error ? error.message : String(error)}`
+        ));
+        continue;
+      }
 
       for (const entry of entries) {
-        const fullPath = path.join(rootPath, entry.name);
+        visitedEntries++;
+        if (visitedEntries > MAX_DIRECTORY_ENTRIES) {
+          scanErrors.push(this.createErrorResult(
+            scanRoot,
+            `Directory scan exceeded the ${MAX_DIRECTORY_ENTRIES}-entry limit.`
+          ));
+          return [
+            ...(await this.scanFiles(scanFiles, config)),
+            ...scanErrors,
+          ];
+        }
 
+        const fullPath = path.join(current.directory, entry.name);
+        const relativePath = path.relative(scanRoot, fullPath).replace(/\\/g, '/');
         if (entry.isDirectory()) {
-          if (this.matchesAnyPattern(`${path.relative(rootPath, fullPath)}/`, config.excludePatterns)) {
+          if (this.matchesAnyPattern(relativePath, config.excludePatterns)) {
             continue;
           }
-          const subResults = await this.scanDirectory(fullPath, config);
-          results.push(...subResults);
+          if (current.depth >= MAX_DIRECTORY_DEPTH) {
+            scanErrors.push(this.createErrorResult(
+              fullPath,
+              `Directory scan exceeded the maximum depth of ${MAX_DIRECTORY_DEPTH}.`
+            ));
+            continue;
+          }
+          directories.push({ directory: fullPath, depth: current.depth + 1 });
         } else if (
-          this.matchesAnyPattern(entry.name, config.includePatterns) &&
-          !this.matchesAnyPattern(path.relative(rootPath, fullPath), config.excludePatterns)
+          entry.isFile() &&
+          this.matchesIncludePattern(relativePath, entry.name, config.includePatterns) &&
+          !this.matchesAnyPattern(relativePath, config.excludePatterns)
         ) {
-          const result = await this.scan(fullPath, config);
-          results.push(result);
+          scanFiles.push(fullPath);
         }
       }
-    } catch (error) {
-      console.warn(
-        `[ADO Inspector] Failed to scan directory ${rootPath}: ${error}`
-      );
     }
 
+    return [
+      ...(await this.scanFiles(scanFiles, config)),
+      ...scanErrors,
+    ];
+  }
+
+  private async scanFiles(
+    filePaths: string[],
+    config: ScanConfig
+  ): Promise<ScanResult[]> {
+    const results = new Array<ScanResult>(filePaths.length);
+    let nextIndex = 0;
+    const workerCount = Math.min(DIRECTORY_SCAN_CONCURRENCY, filePaths.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextIndex < filePaths.length) {
+        const index = nextIndex++;
+        results[index] = await this.scan(filePaths[index], config);
+      }
+    }));
     return results;
+  }
+
+  private matchesIncludePattern(
+    relativePath: string,
+    fileName: string,
+    patterns: string[]
+  ): boolean {
+    return patterns.some((pattern) =>
+      matchesGlob(relativePath, pattern) ||
+      (!pattern.replace(/\\/g, '/').includes('/') && matchesGlob(fileName, pattern))
+    );
   }
 
   private matchesAnyPattern(value: string, patterns: string[]): boolean {
     return patterns.some((pattern) => matchesGlob(value, pattern));
+  }
+
+  private createErrorResult(filePath: string, message: string): ScanResult {
+    const error: TemplateScanError = {
+      file: filePath,
+      line: 1,
+      column: 1,
+      message,
+      type: 'error',
+    };
+    const tree = {
+      root: filePath,
+      tree: {
+        path: filePath,
+        depth: 0,
+        isRoot: true,
+        children: [],
+        parameters: null,
+        referencedLine: 0,
+      },
+      references: [],
+      errors: [error],
+    };
+    return { tree, errors: tree.errors };
   }
 }

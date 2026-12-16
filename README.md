@@ -42,6 +42,13 @@ opens an editable, unsaved YAML document with local templates recursively
 inlined. Simple template
 parameter references are substituted; compile-time `if` and `each` expressions
 remain unchanged. The source pipeline and templates are not modified.
+YAML files read from disk for scanning or referenced-template expansion are
+limited to 5 MiB; larger files and open editor buffers produce an explicit
+error and are not parsed. Template expansion and persistent cache data are
+bounded to 5 MiB and 16 MiB respectively. Directory scans are limited to
+20,000 entries and 50 nested directories. Each template graph is limited to
+5,000 files, 50,000 references, and 100,000 YAML nodes per file; scan failures
+are reported. Eligible files are scanned with bounded concurrency.
 **Validate YAML** performs syntax-only YAML validation; it does not apply an
 Azure DevOps pipeline schema or validate service-specific pipeline semantics.
 Use **Generate Decision Paths** to simulate the conditions in either a pipeline
