@@ -7,6 +7,7 @@ import {
   matchesGlob,
   resolveTemplatePath,
 } from '../utils/templateSecurity';
+import { readYamlFile } from '../utils/readYamlFile';
 import {
   TemplateReferenceTree,
   TemplateNode,
@@ -187,7 +188,7 @@ export class TemplateScanner {
 
     const parsed = (async () => {
       assertWorkspacePath(fullPath, this.workspaceRoot);
-      const content = await fs.readFile(fullPath, 'utf-8');
+      const content = await readYamlFile(fullPath);
       const documents: unknown[] = [];
       const errors: TemplateScanError[] = [];
       const parsedDocuments = yaml.parseAllDocuments(content, {

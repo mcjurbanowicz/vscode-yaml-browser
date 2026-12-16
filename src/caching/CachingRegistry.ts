@@ -134,9 +134,6 @@ export class CachingRegistry {
       const removed = this.cache.delete(oldestFileUri);
       if (removed) {
         this.metrics.evictions++;
-        console.log(
-          `[ADO Inspector] Evicted LRU entry: ${oldestFileUri}`
-        );
       }
     }
   }
@@ -178,10 +175,6 @@ export class CachingRegistry {
       path.join(this.cachePath, this.cacheFileName),
       JSON.stringify(cacheData, null, 2),
       'utf-8'
-    );
-
-    console.log(
-      `[ADO Inspector] Cache persisted: ${this.cache.size} entries`
     );
   }
 
@@ -240,9 +233,6 @@ export class CachingRegistry {
       }
 
       this.metrics.currentSize = this.cache.size;
-      console.log(
-        `[ADO Inspector] Cache restored: ${this.cache.size} entries`
-      );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return;
@@ -288,7 +278,6 @@ export class CachingRegistry {
       maxSize: this.maxSize,
       currentSize: 0,
     };
-    console.log(`[ADO Inspector] Cache cleared`);
   }
 
   /**

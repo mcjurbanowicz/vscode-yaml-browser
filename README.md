@@ -42,6 +42,8 @@ opens an editable, unsaved YAML document with local templates recursively
 inlined. Simple template
 parameter references are substituted; compile-time `if` and `each` expressions
 remain unchanged. The source pipeline and templates are not modified.
+YAML files read from disk for scanning or referenced-template expansion are
+limited to 5 MiB; larger files produce an explicit error and are not processed.
 **Validate YAML** performs syntax-only YAML validation; it does not apply an
 Azure DevOps pipeline schema or validate service-specific pipeline semantics.
 Use **Generate Decision Paths** to simulate the conditions in either a pipeline

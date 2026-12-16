@@ -1,6 +1,8 @@
 import * as path from 'path';
 import * as fs from 'fs';
 
+const MAX_GLOB_DEPTH = 50;
+
 export function isPathWithin(rootPath: string, candidatePath: string): boolean {
   const relative = path.relative(path.resolve(rootPath), path.resolve(candidatePath));
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
@@ -65,71 +67,56 @@ export function matchesGlob(value: string, pattern: string): boolean {
 
   const parts = normalizedPattern.split('/');
   const valueParts = normalizedValue.split('/');
-  const memo = new Map<string, boolean>();
-
-  function match(patternIndex: number, valueIndex: number): boolean {
-    const key = `${patternIndex}:${valueIndex}`;
-    if (memo.has(key)) {
-      return memo.get(key)!;
-    }
-    if (patternIndex === parts.length) {
-      const result = valueIndex === valueParts.length;
-      memo.set(key, result);
-      return result;
-    }
-
-    const part = parts[patternIndex];
-    if (part === '**') {
-      for (let next = valueIndex; next <= valueParts.length; next++) {
-        if (match(patternIndex + 1, next)) {
-          memo.set(key, true);
-          return true;
-        }
-      }
-      memo.set(key, false);
-      return false;
-    }
-
-    if (valueIndex >= valueParts.length) {
-      memo.set(key, false);
-      return false;
-    }
-
-    if (matchText(valueParts[valueIndex], part)) {
-      const result = match(patternIndex + 1, valueIndex + 1);
-      memo.set(key, result);
-      return result;
-    }
-    memo.set(key, false);
+  if (parts.length > MAX_GLOB_DEPTH || valueParts.length > MAX_GLOB_DEPTH) {
     return false;
   }
 
-  return match(0, 0);
+  let matches = new Array<boolean>(valueParts.length + 1).fill(false);
+  matches[0] = true;
+
+  for (const part of parts) {
+    const nextMatches = new Array<boolean>(valueParts.length + 1).fill(false);
+    if (part === '**') {
+      nextMatches[0] = matches[0];
+      for (let valueIndex = 1; valueIndex <= valueParts.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex] || nextMatches[valueIndex - 1];
+      }
+    } else {
+      for (let valueIndex = 1; valueIndex <= valueParts.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex - 1] &&
+          matchText(valueParts[valueIndex - 1], part);
+      }
+    }
+    matches = nextMatches;
+  }
+
+  return matches[valueParts.length];
 }
 
 function matchText(value: string, pattern: string): boolean {
-  const memo = new Map<string, boolean>();
-  function match(patternIndex: number, valueIndex: number): boolean {
-    const key = `${patternIndex}:${valueIndex}`;
-    if (memo.has(key)) {
-      return memo.get(key)!;
+  let matches = new Array<boolean>(value.length + 1).fill(false);
+  matches[0] = true;
+
+  for (let patternIndex = 0; patternIndex < pattern.length; patternIndex++) {
+    const character = pattern[patternIndex];
+    const nextMatches = new Array<boolean>(value.length + 1).fill(false);
+    if (character === '*') {
+      nextMatches[0] = matches[0];
+      for (let valueIndex = 1; valueIndex <= value.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex] || nextMatches[valueIndex - 1];
+      }
+    } else {
+      for (let valueIndex = 1; valueIndex <= value.length; valueIndex++) {
+        nextMatches[valueIndex] =
+          matches[valueIndex - 1] &&
+          (character === '?' || character === value[valueIndex - 1]);
+      }
     }
-    if (patternIndex === pattern.length) {
-      const result = valueIndex === value.length;
-      memo.set(key, result);
-      return result;
-    }
-    if (pattern[patternIndex] === '*') {
-      const result = match(patternIndex + 1, valueIndex) ||
-        (valueIndex < value.length && match(patternIndex, valueIndex + 1));
-      memo.set(key, result);
-      return result;
-    }
-    const result = valueIndex < value.length &&
-      (pattern[patternIndex] === '?' || pattern[patternIndex] === value[valueIndex]) &&
-      match(patternIndex + 1, valueIndex + 1);
-    memo.set(key, result);
-    return result;
+    matches = nextMatches;
   }
-  return match(0, 0);
+
+  return matches[value.length];
 }

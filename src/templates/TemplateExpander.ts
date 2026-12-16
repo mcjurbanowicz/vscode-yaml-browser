@@ -1,7 +1,7 @@
-import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
 import { resolveTemplatePath } from '../utils/templateSecurity';
+import { readYamlFile } from '../utils/readYamlFile';
 
 type ParameterValues = Record<string, unknown>;
 
@@ -263,7 +263,7 @@ export class TemplateExpander {
     const resolvedPath = resolveTemplatePath(templatePath, sourcePath, this.workspaceRoot);
     let templateContent: string;
     try {
-      templateContent = await fs.readFile(resolvedPath, 'utf8');
+      templateContent = await readYamlFile(resolvedPath);
     } catch (error) {
       throw new Error(
         `Could not read template ${templatePath} referenced from ${sourcePath}: ${
