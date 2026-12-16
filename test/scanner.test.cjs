@@ -12,7 +12,10 @@ const {
   generateDecisionPaths,
 } = require('../out/decision/DecisionPathGenerator');
 const { buildYamlStructure } = require('../out/tree/YamlStructure');
-const { referenceDisplayPath } = require('../out/tree/referencePath');
+const {
+  referenceDisplayLabels,
+  referenceDisplayPath,
+} = require('../out/tree/referencePath');
 const yaml = require('yaml');
 const {
   resolveTemplatePath,
@@ -285,6 +288,20 @@ test('displays reference paths from their highest shared directory', () => {
     referenceDisplayPath(activePath, targetPath),
     '../pipelines/otherTemplates/hello.yaml'
   );
+});
+
+test('disambiguates sibling template labels when filenames match', () => {
+  const activePath = path.join('workspace', 'pipelines', 'main.yml');
+  const targetPaths = [
+    path.join('workspace', 'templates', 'build', 'shared.yml'),
+    path.join('workspace', 'templates', 'release', 'shared.yml'),
+  ];
+
+  const labels = referenceDisplayLabels(activePath, targetPaths);
+
+  assert.notEqual(labels[0], labels[1]);
+  assert.ok(labels[0].includes('build'));
+  assert.ok(labels[1].includes('release'));
 });
 
 test('scans nested template references and respects maxDepth', async (t) => {
@@ -718,6 +735,48 @@ test('constrains template paths to the workspace root', async (t) => {
     () => resolveTemplatePath('../../outside.yml', sourceFile, fixtureRoot),
     /escapes the workspace/
   );
+});
+
+test('rejects template symlinks that point outside the workspace', async (t) => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-symlink-'));
+  const outsideRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-outside-'));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  t.after(() => fs.rm(outsideRoot, { recursive: true, force: true }));
+
+  const outsideFile = path.join(outsideRoot, 'secret.yml');
+  await fs.writeFile(outsideFile, 'steps:\n  - script: echo secret\n');
+
+  const templatesDirectory = path.join(fixtureRoot, 'templates');
+  await fs.mkdir(templatesDirectory);
+  const symlinkPath = path.join(templatesDirectory, 'secret.yml');
+  try {
+    await fs.symlink(outsideFile, symlinkPath, 'file');
+  } catch (error) {
+    if (error && ['EPERM', 'EACCES'].includes(error.code)) {
+      t.skip('Symlinks are not permitted in this environment');
+      return;
+    }
+    throw error;
+  }
+
+  assert.throws(
+    () => resolveTemplatePath(
+      'templates/secret.yml',
+      path.join(fixtureRoot, 'pipeline.yml'),
+      fixtureRoot
+    ),
+    /escapes the workspace/
+  );
+
+  const pipelinePath = path.join(fixtureRoot, 'pipeline.yml');
+  await fs.writeFile(pipelinePath, 'steps:\n  - template: templates/secret.yml\n');
+  const cacheDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'ado-yaml-cache-'));
+  t.after(() => fs.rm(cacheDirectory, { recursive: true, force: true }));
+  const result = await new TemplateScanner(
+    new CachingRegistry(cacheDirectory, 100, true),
+    fixtureRoot
+  ).scan('pipeline.yml', config);
+  assert.match(result.errors[0].message, /escapes the workspace/);
 });
 
 test('matches include and exclude settings with bounded glob matching', () => {

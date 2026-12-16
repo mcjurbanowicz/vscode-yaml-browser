@@ -2,7 +2,11 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
 import { CachingRegistry } from '../caching/CachingRegistry';
-import { matchesGlob, resolveTemplatePath } from '../utils/templateSecurity';
+import {
+  assertWorkspacePath,
+  matchesGlob,
+  resolveTemplatePath,
+} from '../utils/templateSecurity';
 import {
   TemplateReferenceTree,
   TemplateNode,
@@ -29,6 +33,11 @@ export interface ScanResult {
 export class TemplateScanner {
   private readonly cache: CachingRegistry;
   private readonly workspaceRoot: string;
+  private readonly parsedFileCache = new Map<
+    string,
+    Promise<{ content: string; documents: unknown[]; errors: TemplateScanError[] }>
+  >();
+  private readonly scanResultCache = new Map<string, TemplateReferenceTree>();
 
   constructor(cache: CachingRegistry, workspaceRoot: string) {
     this.cache = cache;
@@ -45,6 +54,8 @@ export class TemplateScanner {
     filePath: string,
     config: ScanConfig
   ): Promise<ScanResult> {
+    this.parsedFileCache.clear();
+    this.scanResultCache.clear();
     const fullPath = path.resolve(this.workspaceRoot, filePath);
     const configurationSignature = this.getConfigurationSignature(config);
 
@@ -165,80 +176,24 @@ export class TemplateScanner {
     return signatures;
   }
 
-  /**
-   * Recursively scan a file and its referenced templates.
-   */
-  private async scanFile(
-    filePath: string,
-    config: ScanConfig,
-    currentDepth: number = 0,
-    ancestors: Set<string> = new Set<string>()
-  ): Promise<TemplateReferenceTree> {
-    const fullPath = path.resolve(this.workspaceRoot, filePath);
-
-    // Check if file exists
-    try {
-      await fs.access(fullPath);
-    } catch {
-      return {
-        root: filePath,
-        tree: {
-          path: filePath,
-          depth: 0,
-          isRoot: true,
-          children: [],
-          parameters: null,
-          referencedLine: 0,
-        },
-        references: [],
-        errors: [
-          {
-            file: filePath,
-            line: 1,
-            column: 1,
-            message: `File not found: ${fullPath}`,
-            type: 'error' as const,
-          },
-        ],
-      };
+  private getParsedFile(
+    fullPath: string
+  ): Promise<{ content: string; documents: unknown[]; errors: TemplateScanError[] }> {
+    const canonicalPath = path.resolve(fullPath);
+    const cached = this.parsedFileCache.get(canonicalPath);
+    if (cached) {
+      return cached;
     }
 
-    // Read the file
-    let content: string;
-    try {
-      content = await fs.readFile(fullPath, 'utf-8');
-    } catch (error) {
-      return {
-        root: filePath,
-        tree: {
-          path: filePath,
-          depth: 0,
-          isRoot: true,
-          children: [],
-          parameters: null,
-          referencedLine: 0,
-        },
-        references: [],
-        errors: [
-          {
-            file: filePath,
-            line: 1,
-            column: 1,
-            message: `Failed to read file: ${error instanceof Error ? error.message : String(error)}`,
-            type: 'error' as const,
-          },
-        ],
-      };
-    }
-
-    // Parse every YAML document so multi-document pipeline files are scanned.
-    let documents: unknown[];
-    const errors: TemplateScanError[] = [];
-    try {
+    const parsed = (async () => {
+      assertWorkspacePath(fullPath, this.workspaceRoot);
+      const content = await fs.readFile(fullPath, 'utf-8');
+      const documents: unknown[] = [];
+      const errors: TemplateScanError[] = [];
       const parsedDocuments = yaml.parseAllDocuments(content, {
         prettyErrors: true,
       });
-      documents = parsedDocuments.map((document) => {
+      for (const document of parsedDocuments) {
         for (const parseError of document.errors) {
           const position = parseError.linePos?.[0];
           errors.push({
@@ -249,26 +204,89 @@ export class TemplateScanner {
             type: 'error',
           });
         }
-        return document.toJS();
-      });
+        documents.push(document.toJS());
+      }
+      return { content, documents, errors };
+    })();
+    this.parsedFileCache.set(canonicalPath, parsed);
+    return parsed;
+  }
+
+  /**
+   * Recursively scan a file and its referenced templates.
+   */
+  private async scanFile(
+    filePath: string,
+    config: ScanConfig,
+    currentDepth: number = 0,
+    ancestors: Set<string> = new Set<string>()
+  ): Promise<TemplateReferenceTree> {
+    const fullPath = path.resolve(this.workspaceRoot, filePath);
+    const cacheKey = JSON.stringify([
+      fullPath,
+      currentDepth,
+      this.getConfigurationSignature(config),
+    ]);
+    const cachedResult = this.scanResultCache.get(cacheKey);
+    if (cachedResult) {
+      return structuredClone(cachedResult);
+    }
+
+    const result = await this.scanFileUncached(
+      fullPath,
+      config,
+      currentDepth,
+      ancestors
+    );
+    if (result.errors.length === 0) {
+      this.scanResultCache.set(cacheKey, result);
+      return structuredClone(result);
+    }
+    return result;
+  }
+
+  private async scanFileUncached(
+    filePath: string,
+    config: ScanConfig,
+    currentDepth: number,
+    ancestors: Set<string>
+  ): Promise<TemplateReferenceTree> {
+    const fullPath = path.resolve(this.workspaceRoot, filePath);
+    let content: string;
+    let documents: unknown[];
+    const errors: TemplateScanError[] = [];
+    try {
+      const parsed = await this.getParsedFile(fullPath);
+      content = parsed.content;
+      documents = parsed.documents;
+      errors.push(...parsed.errors);
     } catch (error) {
+      const errno = error as NodeJS.ErrnoException;
+      const escapedWorkspace =
+        error instanceof Error && error.message.includes('escapes the workspace');
       return {
-        root: fullPath,
+        root: filePath,
         tree: {
-          path: fullPath,
-          depth: currentDepth,
+          path: filePath,
+          depth: 0,
           isRoot: true,
           children: [],
           parameters: null,
           referencedLine: 0,
         },
         references: [],
-        errors: [...errors,
+        errors: [
           {
-            file: fullPath,
+            file: filePath,
             line: 1,
             column: 1,
-            message: `Failed to parse YAML: ${error instanceof Error ? error.message : String(error)}`,
+            message: escapedWorkspace
+              ? error instanceof Error
+                ? error.message
+                : `Template path escapes the workspace: ${fullPath}`
+              : errno.code === 'ENOENT'
+                ? `File not found: ${fullPath}`
+                : `Failed to read or parse file: ${error instanceof Error ? error.message : String(error)}`,
             type: 'error' as const,
           },
         ],

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { TemplateReferenceTree, TemplateNode } from '../types/templateReference';
+import { referenceDisplayLabels } from './referencePath';
 
 /**
  * Provides a tree view of resolved template references.
@@ -102,14 +103,25 @@ export class TemplateExplorerProvider implements vscode.TreeDataProvider<Templat
     await vscode.window.showTextDocument(document);
   }
 
-  private createNode(node: TemplateNode, parent: TemplateTreeNode | null): TemplateTreeNode {
-    const children = node.children.map((child) => this.createNode(child, null));
+  private createNode(
+    node: TemplateNode,
+    parent: TemplateTreeNode | null,
+    displayLabel?: string
+  ): TemplateTreeNode {
+    const childLabels = referenceDisplayLabels(
+      node.path,
+      node.children.map((child) => child.path)
+    );
+    const children = node.children.map((child, index) =>
+      this.createNode(child, null, childLabels[index])
+    );
     const fileName = node.path.split(/[\\/]/).pop() || node.path;
+    const labelValue = displayLabel ?? fileName;
     const label = node.relationship === 'references'
-      ? `References: ${fileName}`
+      ? `References: ${labelValue}`
       : node.relationship === 'referenced-by'
-        ? `Referenced by: ${fileName}`
-        : fileName;
+        ? `Referenced by: ${labelValue}`
+        : labelValue;
     const treeNode = new TemplateTreeNode(
       node.path,
       label,

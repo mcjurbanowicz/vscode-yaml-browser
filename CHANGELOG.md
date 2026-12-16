@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.17
+- Blocked template symlinks that escape the workspace and clarified links for same-named templates.
+- Improved scanner and glob-matching performance.
+
 ## 0.0.16
 - Secured local template resolution against workspace escapes and added depth/output limits for template expansion.
 - Replaced settings regular expressions with bounded glob matching and restricted cache directory locations.

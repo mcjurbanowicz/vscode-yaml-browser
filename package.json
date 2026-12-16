@@ -3,7 +3,7 @@
   "displayName": "Azure DevOps YAML Inspector",
   "description": "A VS Code extension for inspecting Azure DevOps YAML pipelines. Validates templates, resolves references, and provides navigation between template levels.",
   "license": "MIT",
-  "version": "0.0.16",
+  "version": "0.0.17",
   "publisher": "ado-inspector",
   "repository": {
     "type": "git",
