@@ -2,6 +2,7 @@
 
 ## 0.0.21
 - Improved decision path diagram layout with left-aligned graph rows.
+- Spread conditional branches across separate graph lanes.
 - Reduced the minimum block height and made block height fit its content.
 - Positioned the start block in the diagram's upper-left corner.
 

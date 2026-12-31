@@ -189,7 +189,18 @@ function renderPanel(
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const inputs = ${serializedInputs};
-    let panelState = ${serializedState};
+    const initialPanelState = ${serializedState};
+    const restoredState = vscode.getState() || {};
+    const hasRestoredPanelState = Array.isArray(restoredState.selectedNodeIds) &&
+      restoredState.variants && typeof restoredState.variants === 'object' &&
+      !Array.isArray(restoredState.variants);
+    let panelState = {
+      ...initialPanelState,
+      variants: hasRestoredPanelState ? restoredState.variants : initialPanelState.variants,
+      selectedNodeIds: hasRestoredPanelState
+        ? restoredState.selectedNodeIds
+        : initialPanelState.selectedNodeIds,
+    };
     let variants = panelState.variants;
     let selectedNodeIds = panelState.selectedNodeIds;
     const controls = document.getElementById('controls');
@@ -203,8 +214,13 @@ function renderPanel(
       diagramScrollLeft: 0,
       pageScrollTop: 0,
       pageScrollLeft: 0,
-      ...(vscode.getState() || {}),
+      ...restoredState,
     };
+
+    function savePanelState() {
+      savedView = { ...savedView, variants, selectedNodeIds };
+      vscode.setState(savedView);
+    }
 
     function sameValue(left, right) {
       if (Object.is(left, right)) return true;
@@ -223,7 +239,7 @@ function renderPanel(
 
     function saveView() {
       savedView = { ...savedView, ...readView() };
-      vscode.setState(savedView);
+      savePanelState();
     }
 
     function restoreView(view = savedView) {
@@ -347,10 +363,12 @@ function renderPanel(
       } else {
         next.push(nodeId);
       }
+      variants = readVariants();
+      selectedNodeIds = next;
       saveView();
       vscode.postMessage({
         type: 'selectNodes',
-        variants: readVariants(),
+        variants,
         selectedNodeIds: next,
       });
     }
@@ -395,6 +413,7 @@ function renderPanel(
       panelState = nextState;
       selectedNodeIds = nextState.selectedNodeIds;
       syncVariants(nextState.variants);
+      savePanelState();
       const result = nextState.result;
       const graph = result.graph;
       const ranks = new Map(graph.nodes.map(node => [node.id, 0]));
@@ -440,6 +459,7 @@ function renderPanel(
               if (edge.label === 'true') branchOffset = -0.5;
               if (edge.label === 'false') branchOffset = 0.5;
             }
+
             return [sourceLane + branchOffset];
           });
           lanes.set(
@@ -458,6 +478,8 @@ function renderPanel(
       });
       const orderedRanks = Array.from(rankLayers.keys()).sort((left, right) => left - right);
       const positions = new Map();
+      const minimumLane = Math.min(0, ...lanes.values());
+      const laneSpacing = nodeWidth + gapX;
       let nextY = 28;
       let diagramWidth = 56;
       orderedRanks.forEach(rank => {
@@ -466,11 +488,14 @@ function renderPanel(
           graph.nodes.indexOf(left) - graph.nodes.indexOf(right)
         );
         const rowHeight = Math.max(...nodes.map(node => nodeHeights.get(node.id)));
-        nodes.forEach((node, index) => {
+        let nextX = 28;
+        nodes.forEach(node => {
           const isStart = node.id === graph.nodes[0].id;
-          const x = isStart ? 4 : 28 + index * (nodeWidth + gapX);
+          const desiredX = 28 + ((lanes.get(node.id) || 0) - minimumLane) * laneSpacing;
+          const x = isStart ? 4 : Math.max(desiredX, nextX);
           const y = isStart ? 4 : nextY;
           positions.set(node.id, { x, y });
+          nextX = x + laneSpacing;
           diagramWidth = Math.max(diagramWidth, x + nodeWidth + 28);
         });
         nextY += rowHeight + gapY;
@@ -638,6 +663,9 @@ function renderPanel(
       }
     });
     render(panelState);
+    if (hasRestoredPanelState) {
+      vscode.postMessage({ type: 'update', variants, selectedNodeIds });
+    }
   </script>
 </body>
 </html>`;
