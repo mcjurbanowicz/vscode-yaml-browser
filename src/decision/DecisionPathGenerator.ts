@@ -10,9 +10,44 @@ export interface ScenarioInput {
   candidates: unknown[];
 }
 
+export interface SourceRange {
+  start: number;
+  end: number;
+  sourcePath?: string;
+}
+
+export interface ExpandedSourceMapEntry {
+  expandedRange: { start: number; end: number };
+  sourcePath: string;
+  sourceRange: { start: number; end: number };
+}
+
+export interface SourceLocation {
+  label: string;
+  range: SourceRange;
+}
+
 export interface DecisionPathResult {
   mermaid: string;
   unresolvedConditions: string[];
+  graph: {
+    nodes: FlowNode[];
+    edges: FlowEdge[];
+  };
+}
+
+export interface DecisionPathPanelState {
+  result: DecisionPathResult;
+  variants: Record<string, unknown[]>;
+  selectedNodeIds: string[];
+  selectionIssue?: { severity: 'warning' | 'error'; message: string };
+  coverageWarning?: string;
+}
+
+export interface DecisionPathPanelRequest {
+  type: 'update' | 'selectNodes';
+  variants: Record<string, unknown[]>;
+  selectedNodeIds: string[];
 }
 
 type Expression =
@@ -698,6 +733,10 @@ interface FlowNode {
   id: string;
   label: string;
   shape: 'start' | 'action' | 'decision' | 'finish';
+  sourceRange?: SourceRange;
+  navigationRange?: SourceRange;
+  sourceLocations?: SourceLocation[];
+  members?: string[];
 }
 
 interface FlowEdge {
@@ -708,13 +747,148 @@ interface FlowEdge {
   highlighted: boolean;
 }
 
+interface YamlSyntaxNode {
+  range?: number[] | null;
+  items?: unknown[];
+}
+
+function mapYamlSourceRanges(
+  syntaxRoot: unknown,
+  root: unknown,
+  sourceRanges: WeakMap<object, SourceRange>,
+  entrySourceRanges: WeakMap<object, Map<string, { key?: SourceRange; value?: SourceRange }>>,
+  expandedSourceMap: Map<string, ExpandedSourceMapEntry>
+): void {
+  const pending: Array<{ syntax: unknown; value: unknown }> = [
+    { syntax: syntaxRoot, value: root },
+  ];
+  const visited = new WeakSet<object>();
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (!current.value || typeof current.value !== 'object' ||
+      !current.syntax || typeof current.syntax !== 'object') {
+      continue;
+    }
+
+    const syntax = current.syntax as YamlSyntaxNode;
+    const sourceRange = sourceRangeForSyntax(current.syntax, expandedSourceMap);
+    if (!sourceRanges.has(current.value) && sourceRange) {
+      sourceRanges.set(current.value, sourceRange);
+    }
+    if (visited.has(current.value)) {
+      continue;
+    }
+    visited.add(current.value);
+    if (!Array.isArray(syntax.items)) {
+      continue;
+    }
+
+    if (Array.isArray(current.value)) {
+      for (let index = 0; index < Math.min(syntax.items.length, current.value.length); index++) {
+        pending.push({ syntax: syntax.items[index], value: current.value[index] });
+      }
+      continue;
+    }
+
+    for (const item of syntax.items) {
+      if (!item || typeof item !== 'object') {
+        continue;
+      }
+      const pair = item as { key?: { value?: unknown }; value?: unknown };
+      const key = pair.key?.value;
+      if ((typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'boolean') ||
+        !Object.hasOwn(current.value, String(key))) {
+        continue;
+      }
+      const propertyName = String(key);
+      const propertyRanges = entrySourceRanges.get(current.value) ?? new Map();
+      const entryRanges = propertyRanges.get(propertyName) ?? {};
+      const keyRange = sourceRangeForSyntax(pair.key, expandedSourceMap);
+      const valueRange = sourceRangeForSyntax(pair.value, expandedSourceMap);
+      if (keyRange) {
+        entryRanges.key = keyRange;
+      }
+      if (valueRange) {
+        entryRanges.value = valueRange;
+      }
+      propertyRanges.set(propertyName, entryRanges);
+      entrySourceRanges.set(current.value, propertyRanges);
+      pending.push({
+        syntax: pair.value,
+        value: (current.value as Record<string, unknown>)[propertyName],
+      });
+    }
+  }
+}
+
+function sourceRangeForSyntax(
+  syntax: unknown,
+  expandedSourceMap: Map<string, ExpandedSourceMapEntry>
+): SourceRange | undefined {
+  if (!syntax || typeof syntax !== 'object') {
+    return undefined;
+  }
+  const range = (syntax as YamlSyntaxNode).range;
+  if (!Array.isArray(range) || typeof range[0] !== 'number' ||
+    typeof range[1] !== 'number') {
+    return undefined;
+  }
+  const location = expandedSourceMap.get(`${range[0]}:${range[1]}`);
+  return location
+    ? { ...location.sourceRange, sourcePath: location.sourcePath }
+    : { start: range[0], end: range[1] };
+}
+
+function mergeSourceLocations(nodes: FlowNode[]): SourceLocation[] {
+  const locationsBySource = new Map<string, SourceLocation>();
+  for (const node of nodes) {
+    const locations = node.sourceLocations ??
+      (node.sourceRange ? [{ label: node.label, range: node.sourceRange }] : []);
+    for (const location of locations) {
+      const sourceKey = location.range.sourcePath ?? '';
+      const existing = locationsBySource.get(sourceKey);
+      if (existing) {
+        existing.range.start = Math.min(existing.range.start, location.range.start);
+        existing.range.end = Math.max(existing.range.end, location.range.end);
+        existing.label = `${existing.label}, ${location.label}`;
+      } else {
+        locationsBySource.set(sourceKey, {
+          label: location.label,
+          range: { ...location.range },
+        });
+      }
+    }
+  }
+  return [...locationsBySource.values()];
+}
+
 class MermaidFlowBuilder {
   private readonly nodes: FlowNode[] = [];
   private readonly edges: FlowEdge[] = [];
   private readonly unresolvedConditions = new Set<string>();
   private nextId = 0;
 
-  constructor(private readonly inputs: Record<string, unknown>) {}
+  constructor(
+    private readonly inputs: Record<string, unknown>,
+    private readonly sourceRanges: WeakMap<object, SourceRange>,
+    private readonly entrySourceRanges: WeakMap<
+      object,
+      Map<string, { key?: SourceRange; value?: SourceRange }>
+    >
+  ) {}
+
+  private propertySourceRange(object: object, key: string): SourceRange | undefined {
+    const ranges = this.entrySourceRanges.get(object)?.get(key);
+    if (!ranges?.key || !ranges.value ||
+      ranges.key.sourcePath !== ranges.value.sourcePath) {
+      return ranges?.value ?? ranges?.key;
+    }
+    return {
+      start: Math.min(ranges.key.start, ranges.value.start),
+      end: Math.max(ranges.key.end, ranges.value.end),
+      sourcePath: ranges.key.sourcePath,
+    };
+  }
 
   build(documents: unknown[]): DecisionPathResult {
     const start = this.addNode('Start', 'start');
@@ -724,21 +898,23 @@ class MermaidFlowBuilder {
       continuation = this.pipelineSequence(documents[index], continuation);
     }
     this.addEdge(start, continuation, undefined);
+    this.collapseSequentialHierarchyActions();
+    this.collapseLinearActionSequences();
     this.highlightScenarioPath(start);
 
     const lines = ['flowchart TD'];
     for (const node of this.nodes) {
       const shape = node.shape === 'start'
-        ? `(["${this.escapeLabel(node.label)}"])`
+        ? `(["${escapeMermaidLabel(node.label)}"])`
         : node.shape === 'finish'
-          ? `(["${this.escapeLabel(node.label)}"])`
+          ? `(["${escapeMermaidLabel(node.label)}"])`
           : node.shape === 'decision'
-            ? `{"${this.escapeLabel(node.label)}"}`
-            : `["${this.escapeLabel(node.label)}"]`;
+            ? `{"${escapeMermaidLabel(node.label)}"}`
+            : `["${escapeMermaidLabel(node.label)}"]`;
       lines.push(`  ${node.id}${shape}`);
     }
     for (const edge of this.edges) {
-      const label = edge.label ? `|${this.escapeLabel(edge.label)}|` : '';
+      const label = edge.label ? `|${escapeMermaidLabel(edge.label)}|` : '';
       lines.push(`  ${edge.from} -->${label} ${edge.to}`);
     }
     const selectedEdges = this.edges
@@ -752,6 +928,10 @@ class MermaidFlowBuilder {
     return {
       mermaid: lines.join('\n'),
       unresolvedConditions: [...this.unresolvedConditions],
+      graph: {
+        nodes: this.nodes,
+        edges: this.edges,
+      },
     };
   }
 
@@ -782,28 +962,46 @@ class MermaidFlowBuilder {
     for (let index = items.length - 1; index >= 0; index--) {
       if (items[index] && typeof items[index] === 'object' && !Array.isArray(items[index])) {
         const current = Object.entries(items[index] as Record<string, unknown>)
-          .map(([key, value]) => ({ conditional: conditionalKey(key), value }))
+          .map(([key, value]) => ({ key, conditional: conditionalKey(key), value }))
           .find((entry) => entry.conditional !== undefined);
         if (current?.conditional) {
           let start = index;
-          while (start > 0) {
+          let foundIf = current.conditional.kind === 'if';
+          while (start > 0 && !foundIf) {
             const previous = items[start - 1];
             if (!previous || typeof previous !== 'object' || Array.isArray(previous)) {
               break;
             }
-            const hasConditional = Object.keys(previous as Record<string, unknown>)
-              .some((key) => conditionalKey(key) !== undefined);
-            if (!hasConditional) {
+            const previousConditional = Object.keys(previous as Record<string, unknown>)
+              .map(conditionalKey)
+              .find((conditional) => conditional !== undefined);
+            if (!previousConditional ||
+              !['if', 'elseif'].includes(previousConditional.kind)) {
               break;
             }
             start--;
+            foundIf = previousConditional.kind === 'if';
+          }
+          if (!foundIf) {
+            const branchItems = Array.isArray(current.value) ? current.value : [current.value];
+            next = current.conditional.kind === 'else'
+              ? this.sequence(branchItems, kind, next)
+              : this.gate(
+                `Include ${kind.toLowerCase()} block?`,
+                current.conditional.expression,
+                this.sequence(branchItems, kind, next),
+                next,
+                this.entrySourceRanges.get(items[index] as object)?.get(current.key)?.key ??
+                this.sourceRanges.get(items[index] as object)
+              );
+            continue;
           }
 
           let branch = next;
           for (let branchIndex = index; branchIndex >= start; branchIndex--) {
             const branchObject = items[branchIndex] as Record<string, unknown>;
             const entry = Object.entries(branchObject)
-              .map(([key, value]) => ({ conditional: conditionalKey(key), value }))
+              .map(([key, value]) => ({ key, conditional: conditionalKey(key), value }))
               .find((item) => item.conditional !== undefined);
             if (!entry?.conditional) {
               continue;
@@ -817,7 +1015,9 @@ class MermaidFlowBuilder {
                 `Include ${kind.toLowerCase()} block?`,
                 entry.conditional.expression,
                 included,
-                branch
+                branch,
+                this.entrySourceRanges.get(branchObject)?.get(entry.key)?.key ??
+                this.sourceRanges.get(branchObject)
               );
             }
           }
@@ -825,6 +1025,18 @@ class MermaidFlowBuilder {
           index = start;
           continue;
         }
+      }
+      if (kind === 'Step' && this.isSequentialStep(items[index])) {
+        let start = index;
+        while (start > 0 && this.isSequentialStep(items[start - 1])) {
+          start--;
+        }
+        const run = items.slice(start, index + 1);
+        next = run.length > 1
+          ? this.stepGroup(run, start, next)
+          : this.item(items[index], kind, index, next);
+        index = start;
+        continue;
       }
       next = this.item(items[index], kind, index, next);
     }
@@ -850,7 +1062,9 @@ class MermaidFlowBuilder {
           `Include ${kind.toLowerCase()} block?`,
           conditionalEntry.conditional?.expression ?? '',
           included,
-          continuation
+          continuation,
+          this.entrySourceRanges.get(object)?.get(conditionalEntry.key)?.key ??
+          this.sourceRanges.get(object)
         );
     }
 
@@ -861,7 +1075,73 @@ class MermaidFlowBuilder {
       : kind === 'Job' && Array.isArray(object.steps)
         ? this.sequence(object.steps, 'Step', continuation)
         : continuation;
-    return this.action(kind, label, condition, childSequence, continuation);
+    return this.action(
+      kind,
+      label,
+      condition,
+      childSequence,
+      continuation,
+      this.sourceRanges.get(object),
+      this.propertySourceRange(object, 'condition')
+    );
+  }
+
+  private isSequentialStep(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return true;
+    }
+    const object = value as Record<string, unknown>;
+    return !Object.hasOwn(object, 'condition') &&
+      !Object.keys(object).some((key) => conditionalKey(key) !== undefined);
+  }
+
+  private stepGroup(items: unknown[], firstIndex: number, continuation: string): string {
+    const members = items.map((value, offset) => {
+      const index = firstIndex + offset;
+      const label = value && typeof value === 'object' && !Array.isArray(value)
+        ? this.itemLabel(value as Record<string, unknown>, 'Step', index)
+        : `Step ${index + 1}`;
+      const sourceRange = value && typeof value === 'object'
+        ? this.sourceRanges.get(value)
+        : undefined;
+      return { label, sourceRange };
+    });
+    const ranges = members
+      .map((member) => member.sourceRange)
+      .filter((range): range is SourceRange => range !== undefined);
+    const sameSource = ranges.length > 0 &&
+      ranges.every((range) => range.sourcePath === ranges[0].sourcePath);
+    const sourceRange = sameSource
+      ? ranges.reduce<SourceRange | undefined>((combined, range) => ({
+        start: combined ? Math.min(combined.start, range.start) : range.start,
+        end: combined ? Math.max(combined.end, range.end) : range.end,
+        sourcePath: range.sourcePath,
+      }), undefined)
+      : ranges[0];
+    const labels = members.map((member) => member.label);
+    const sourceLocations = members
+      .filter((member): member is typeof member & { sourceRange: SourceRange } =>
+        member.sourceRange !== undefined
+      )
+      .map((member) => ({
+        label: member.label,
+        range: member.sourceRange,
+      }));
+    const nodeId = this.addNode(
+      labels.join('\n'),
+      'action',
+      sourceRange,
+      labels,
+      mergeSourceLocations(sourceLocations.map((location) => ({
+        id: '',
+        label: location.label,
+        shape: 'action',
+        sourceRange: location.range,
+      }))),
+      sourceRange
+    );
+    this.addEdge(nodeId, continuation, undefined, true);
+    return nodeId;
   }
 
   private action(
@@ -869,16 +1149,25 @@ class MermaidFlowBuilder {
     label: string,
     condition: string | undefined,
     bodyContinuation: string,
-    skipContinuation = bodyContinuation
+    skipContinuation = bodyContinuation,
+    sourceRange?: SourceRange,
+    conditionSourceRange?: SourceRange
   ): string {
-    const actionId = this.addNode(`${kind}: ${label}`, 'action');
+    const actionId = this.addNode(
+      `${kind}: ${label}`,
+      'action',
+      sourceRange,
+      undefined,
+      sourceRange ? [{ label: `${kind}: ${label}`, range: sourceRange }] : undefined
+    );
     this.addEdge(actionId, bodyContinuation, undefined, true);
     return condition
       ? this.gate(
         `Run ${kind.toLowerCase()} "${label}"?`,
         condition,
         actionId,
-        skipContinuation
+        skipContinuation,
+        conditionSourceRange ?? sourceRange
       )
       : actionId;
   }
@@ -887,7 +1176,8 @@ class MermaidFlowBuilder {
     label: string,
     source: string,
     includePath: string,
-    skipPath: string
+    skipPath: string,
+    sourceRange?: SourceRange
   ): string {
     let result: boolean | typeof unknownValue = unknownValue;
     try {
@@ -895,9 +1185,15 @@ class MermaidFlowBuilder {
     } catch {
       this.unresolvedConditions.add(source);
     }
-    const decisionId = this.addNode(`${label}\n${source}`, 'decision');
-    this.addEdge(decisionId, includePath, 'Yes', result === true);
-    this.addEdge(decisionId, skipPath, 'No', result === false);
+    const decisionId = this.addNode(
+      `${label}\n${source}`,
+      'decision',
+      sourceRange,
+      undefined,
+      sourceRange ? [{ label, range: sourceRange }] : undefined
+    );
+    this.addEdge(decisionId, includePath, 'true', result === true);
+    this.addEdge(decisionId, skipPath, 'false', result === false);
     if (result === unknownValue) {
       this.unresolvedConditions.add(source);
     }
@@ -922,9 +1218,24 @@ class MermaidFlowBuilder {
     return `${kind} ${index + 1}`;
   }
 
-  private addNode(label: string, shape: FlowNode['shape']): string {
+  private addNode(
+    label: string,
+    shape: FlowNode['shape'],
+    sourceRange?: SourceRange,
+    members?: string[],
+    sourceLocations?: SourceLocation[],
+    navigationRange?: SourceRange
+  ): string {
     const id = `n${this.nextId++}`;
-    this.nodes.push({ id, label, shape });
+    this.nodes.push({
+      id,
+      label,
+      shape,
+      sourceRange,
+      navigationRange,
+      members,
+      sourceLocations,
+    });
     return id;
   }
 
@@ -935,6 +1246,152 @@ class MermaidFlowBuilder {
     scenarioChoice = false
   ): void {
     this.edges.push({ from, to, label, scenarioChoice, highlighted: false });
+  }
+
+  private collapseSequentialHierarchyActions(): void {
+    const nodesById = new Map(this.nodes.map((node) => [node.id, node]));
+    for (const stage of this.nodes) {
+      if (stage.shape !== 'action' || !stage.label.startsWith('Stage: ') ||
+        !stage.sourceRange) {
+        continue;
+      }
+      const outgoing = this.edges.filter((edge) => edge.from === stage.id);
+      if (outgoing.length !== 1 || !outgoing[0].scenarioChoice) {
+        continue;
+      }
+      const stageToJob = outgoing[0];
+      const job = nodesById.get(stageToJob.to);
+      if (!job || job.shape !== 'action' || !job.label.startsWith('Job: ') ||
+        !job.sourceRange || job.sourceRange.sourcePath !== stage.sourceRange.sourcePath) {
+        continue;
+      }
+      const incoming = this.edges.filter((edge) => edge.to === job.id);
+      if (incoming.length !== 1 || incoming[0] !== stageToJob) {
+        continue;
+      }
+
+      stage.label = `${stage.label}\n${job.label}`;
+      stage.members = [stage.label.split('\n')[0], job.label];
+      stage.sourceLocations = mergeSourceLocations([stage, job]);
+      stage.sourceRange = stage.sourceLocations[0]?.range;
+      stage.navigationRange = stage.navigationRange ?? job.navigationRange;
+      this.edges.splice(this.edges.indexOf(stageToJob), 1);
+      for (const edge of this.edges) {
+        if (edge.from === job.id) {
+          edge.from = stage.id;
+        }
+      }
+      this.nodes.splice(this.nodes.indexOf(job), 1);
+      nodesById.delete(job.id);
+    }
+  }
+
+  private collapseLinearActionSequences(): void {
+    const nodesById = new Map(this.nodes.map((node) => [node.id, node]));
+    const outgoing = new Map<string, FlowEdge[]>();
+    const incoming = new Map<string, FlowEdge[]>();
+    for (const edge of this.edges) {
+      const fromEdges = outgoing.get(edge.from) ?? [];
+      fromEdges.push(edge);
+      outgoing.set(edge.from, fromEdges);
+      const toEdges = incoming.get(edge.to) ?? [];
+      toEdges.push(edge);
+      incoming.set(edge.to, toEdges);
+    }
+
+    const remainingIncoming = new Map(
+      this.nodes.map((node) => [node.id, incoming.get(node.id)?.length ?? 0])
+    );
+    const pending = this.nodes
+      .filter((node) => remainingIncoming.get(node.id) === 0)
+      .map((node) => node.id);
+    const topologicalOrder: string[] = [];
+    let pendingIndex = 0;
+    while (pendingIndex < pending.length) {
+      const id = pending[pendingIndex++];
+      topologicalOrder.push(id);
+      for (const edge of outgoing.get(id) ?? []) {
+        const remaining = remainingIncoming.get(edge.to);
+        if (remaining === undefined) {
+          continue;
+        }
+        remainingIncoming.set(edge.to, remaining - 1);
+        if (remaining === 1) {
+          pending.push(edge.to);
+        }
+      }
+    }
+
+    const groups: FlowNode[][] = [];
+    const absorbed = new Set<string>();
+    for (const id of topologicalOrder) {
+      const first = nodesById.get(id);
+      if (!first || first.shape !== 'action' || absorbed.has(id)) {
+        continue;
+      }
+      const chain = [first];
+      let current = first;
+      while (true) {
+        const edges = outgoing.get(current.id) ?? [];
+        if (edges.length !== 1 || !edges[0].scenarioChoice || edges[0].label !== undefined) {
+          break;
+        }
+        const next = nodesById.get(edges[0].to);
+        if (!next || next.shape !== 'action' ||
+          (incoming.get(next.id)?.length ?? 0) !== 1 || absorbed.has(next.id)) {
+          break;
+        }
+        chain.push(next);
+        absorbed.add(next.id);
+        current = next;
+      }
+      if (chain.length > 1) {
+        groups.push(chain);
+      }
+    }
+    if (groups.length === 0) {
+      return;
+    }
+
+    const groupByNodeId = new Map<string, string>();
+    for (const group of groups) {
+      const first = group[0];
+      const items = group.flatMap((node) => node.members ?? [
+        node.label.replace(/^(Stage|Job|Step): /, '$1 '),
+      ]);
+      first.label = items.join('\n');
+      first.members = items;
+      first.sourceLocations = mergeSourceLocations(group);
+      first.navigationRange = group.find((node) => node.navigationRange)?.navigationRange;
+      first.sourceRange = first.navigationRange ?? first.sourceLocations[0]?.range;
+
+      for (const node of group) {
+        groupByNodeId.set(node.id, first.id);
+      }
+    }
+
+    const retainedEdges: FlowEdge[] = [];
+    for (const edge of this.edges) {
+      const from = groupByNodeId.get(edge.from) ?? edge.from;
+      const to = groupByNodeId.get(edge.to) ?? edge.to;
+      if (from === to) {
+        continue;
+      }
+      edge.from = from;
+      edge.to = to;
+      retainedEdges.push(edge);
+    }
+    this.edges.length = 0;
+    for (const edge of retainedEdges) {
+      this.edges.push(edge);
+    }
+    const retainedNodes = this.nodes.filter((node) =>
+      !groupByNodeId.has(node.id) || groupByNodeId.get(node.id) === node.id
+    );
+    this.nodes.length = 0;
+    for (const node of retainedNodes) {
+      this.nodes.push(node);
+    }
   }
 
   private highlightScenarioPath(start: string): void {
@@ -960,21 +1417,303 @@ class MermaidFlowBuilder {
     }
   }
 
-  private escapeLabel(label: string): string {
-    return label.replace(/&/g, '#amp;').replace(/"/g, '#quot;').replace(/\n/g, '<br/>');
-  }
 }
 
 export function generateDecisionPaths(
   content: string,
-  inputs: Record<string, unknown>
+  inputs: Record<string, unknown>,
+  sourceMap: ExpandedSourceMapEntry[] = []
 ): DecisionPathResult {
   const documents = yaml.parseAllDocuments(content, { prettyErrors: true });
   const parseErrors = documents.flatMap((document) => document.errors);
   if (parseErrors.length > 0) {
     throw new Error(`Could not parse YAML: ${parseErrors.map((error) => error.message).join('; ')}`);
   }
-  return new MermaidFlowBuilder(inputs).build(
-    documents.map((document) => document.toJS())
+  const sourceRanges = new WeakMap<object, SourceRange>();
+  const entrySourceRanges = new WeakMap<
+    object,
+    Map<string, { key?: SourceRange; value?: SourceRange }>
+  >();
+  const expandedSourceMap = new Map(
+    sourceMap.map((location) => [
+      `${location.expandedRange.start}:${location.expandedRange.end}`,
+      location,
+    ])
   );
+  const values = documents.map((document) => {
+    const value = document.toJS();
+    mapYamlSourceRanges(
+      document.contents,
+      value,
+      sourceRanges,
+      entrySourceRanges,
+      expandedSourceMap
+    );
+    return value;
+  });
+  return new MermaidFlowBuilder(inputs, sourceRanges, entrySourceRanges).build(values);
+}
+
+const unsetScenarioValue = Symbol('unset-scenario-value');
+const maxDisplayedScenarios = 256;
+const maxSelectionAttempts = 5000;
+
+function sameScenarioValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function uniqueScenarioValues(values: unknown[]): unknown[] {
+  return values.filter((value, index) =>
+    values.findIndex((other) => sameScenarioValue(value, other)) === index
+  );
+}
+
+function expandScenarioVariants(
+  inputs: ScenarioInput[],
+  variants: Record<string, unknown[]>,
+  limit: number
+): { scenarios: Record<string, unknown>[]; truncated: boolean } {
+  let scenarios: Record<string, unknown>[] = [{}];
+  let truncated = false;
+  for (const input of inputs) {
+    const choices = uniqueScenarioValues(variants[input.key] ?? []);
+    if (choices.length === 0) {
+      continue;
+    }
+    const next: Record<string, unknown>[] = [];
+    for (const scenario of scenarios) {
+      for (const value of choices) {
+        if (next.length >= limit) {
+          truncated = true;
+          break;
+        }
+        next.push({ ...scenario, [input.key]: value });
+      }
+      if (truncated) {
+        break;
+      }
+    }
+    scenarios = next;
+  }
+  return { scenarios: scenarios.length ? scenarios : [{}], truncated };
+}
+
+function escapeMermaidLabel(label: string): string {
+  return label.replace(/&/g, '#amp;').replace(/"/g, '#quot;').replace(/\n/g, '<br/>');
+}
+
+function renderMermaid(result: DecisionPathResult): string {
+  const lines = ['flowchart TD'];
+  for (const node of result.graph.nodes) {
+    const label = escapeMermaidLabel(node.label);
+    const shape = node.shape === 'start'
+      ? `(["${label}"])`
+      : node.shape === 'finish'
+        ? `(["${label}"])`
+        : node.shape === 'decision'
+          ? `{"${label}"}`
+          : `["${label}"]`;
+    lines.push(`  ${node.id}${shape}`);
+  }
+  for (const edge of result.graph.edges) {
+    const label = edge.label ? `|${escapeMermaidLabel(edge.label)}|` : '';
+    lines.push(`  ${edge.from} -->${label} ${edge.to}`);
+  }
+  const selectedEdges = result.graph.edges
+    .map((edge, index) => edge.highlighted ? index : -1)
+    .filter((index) => index >= 0);
+  if (selectedEdges.length > 0) {
+    lines.push(`  linkStyle ${selectedEdges.join(',')} stroke:#2e8b57,stroke-width:3px`);
+  }
+  return lines.join('\n');
+}
+
+function createCoverageResult(
+  content: string,
+  scenarios: Record<string, unknown>[],
+  sourceMap: ExpandedSourceMapEntry[]
+): { result: DecisionPathResult; activeByScenario: Set<string>[] } {
+  const results = scenarios.map((scenario) =>
+    generateDecisionPaths(content, scenario, sourceMap)
+  );
+  const result = results[0];
+  result.graph.edges.forEach((edge, index) => {
+    edge.highlighted = results.some((scenarioResult) =>
+      scenarioResult.graph.edges[index]?.highlighted
+    );
+  });
+  result.unresolvedConditions = [
+    ...new Set(results.flatMap((scenarioResult) => scenarioResult.unresolvedConditions)),
+  ];
+  result.mermaid = renderMermaid(result);
+  return {
+    result,
+    activeByScenario: results.map(traversedNodes),
+  };
+}
+
+function traversedNodes(result: DecisionPathResult): Set<string> {
+  const nodes = new Set<string>();
+  const nodesById = new Map(result.graph.nodes.map((node) => [node.id, node]));
+  const outgoing = new Map<string, FlowEdge[]>();
+  for (const edge of result.graph.edges) {
+    const edges = outgoing.get(edge.from) ?? [];
+    edges.push(edge);
+    outgoing.set(edge.from, edges);
+  }
+  let current = result.graph.nodes.find((node) => node.shape === 'start')?.id;
+  while (current && !nodes.has(current)) {
+    nodes.add(current);
+    const node = nodesById.get(current);
+    if (!node || node.shape === 'finish') {
+      break;
+    }
+    current = outgoing.get(current)?.find((edge) => edge.highlighted)?.to;
+  }
+  return nodes;
+}
+
+function scenarioForVariants(
+  inputs: ScenarioInput[],
+  variants: Record<string, unknown[]>
+): Record<string, unknown[]> {
+  return Object.fromEntries(inputs.map((input) => [
+    input.key,
+    uniqueScenarioValues(variants[input.key] ?? []),
+  ]));
+}
+
+export function createDecisionPathPanelState(
+  content: string,
+  inputs: ScenarioInput[],
+  variants: Record<string, unknown[]>,
+  selectedNodeIds: string[],
+  sourceMap: ExpandedSourceMapEntry[] = [],
+  activateSelection = false
+): DecisionPathPanelState {
+  let effectiveVariants = scenarioForVariants(inputs, variants);
+  const selectedIds = [...new Set(selectedNodeIds)];
+  let selectionIssue: DecisionPathPanelState['selectionIssue'];
+  let selectionScenarios: Record<string, unknown>[] | undefined;
+  let selectionSearchTruncated = false;
+
+  if (activateSelection && selectedIds.length > 0) {
+    const domains = inputs.map((input) => {
+      const current = effectiveVariants[input.key] ?? [];
+      const values = uniqueScenarioValues([
+        ...current,
+        ...input.candidates,
+        ...(input.defaultValue === undefined ? [] : [input.defaultValue]),
+      ]);
+      return {
+        key: input.key,
+        values: values.length ? values : [unsetScenarioValue],
+      };
+    });
+    const total = domains.reduce((count, domain) => count * domain.values.length, 1);
+    const individuallyReachable = new Set<string>();
+    let unresolvedFound = false;
+    let attempts = 0;
+    const matchedScenarios: Record<string, unknown>[] = [];
+
+    const visit = (index: number, scenario: Record<string, unknown>): void => {
+      if (attempts >= maxSelectionAttempts ||
+        matchedScenarios.length >= maxDisplayedScenarios ||
+        (selectedIds.length === 1 && matchedScenarios.length > 0)) {
+        return;
+      }
+      if (index === domains.length) {
+        attempts++;
+        const result = generateDecisionPaths(content, scenario, sourceMap);
+        unresolvedFound ||= result.unresolvedConditions.length > 0;
+        const activeNodes = traversedNodes(result);
+        for (const selectedId of selectedIds) {
+          if (activeNodes.has(selectedId)) {
+            individuallyReachable.add(selectedId);
+          }
+        }
+        if (selectedIds.some((selectedId) => activeNodes.has(selectedId))) {
+          matchedScenarios.push({ ...scenario });
+        }
+        return;
+      }
+      const domain = domains[index];
+      for (const value of domain.values) {
+        const nextScenario = { ...scenario };
+        if (value !== unsetScenarioValue) {
+          nextScenario[domain.key] = value;
+        }
+        visit(index + 1, nextScenario);
+        if (attempts >= maxSelectionAttempts ||
+          matchedScenarios.length >= maxDisplayedScenarios ||
+          (selectedIds.length === 1 && matchedScenarios.length > 0)) {
+          break;
+        }
+      }
+    };
+    visit(0, {});
+
+    selectionScenarios = matchedScenarios.length ? matchedScenarios : undefined;
+    selectionSearchTruncated = total > attempts &&
+      (attempts >= maxSelectionAttempts || matchedScenarios.length >= maxDisplayedScenarios);
+    if (matchedScenarios.length > 0) {
+      effectiveVariants = Object.fromEntries(inputs.map((input) => [
+        input.key,
+        uniqueScenarioValues(matchedScenarios
+          .filter((scenario) => Object.hasOwn(scenario, input.key))
+          .map((scenario) => scenario[input.key])),
+      ]));
+    }
+
+    const missingSelection = selectedIds.some((selectedId) =>
+      !individuallyReachable.has(selectedId)
+    );
+    if (missingSelection &&
+      (unresolvedFound || selectionSearchTruncated || total > maxSelectionAttempts)) {
+      selectionIssue = {
+        severity: 'warning',
+        message: 'Could not find parameter alternatives for every selected block because some conditions are unresolved or the search limit was reached.',
+      };
+    } else if (missingSelection) {
+      selectionIssue = {
+        severity: 'error',
+        message: 'No available parameter alternative activates every selected block.',
+      };
+    }
+  }
+
+  const expanded = expandScenarioVariants(inputs, effectiveVariants, maxDisplayedScenarios);
+  const scenarios = selectionScenarios ?? expanded.scenarios;
+  const coverage = createCoverageResult(content, scenarios, sourceMap);
+  const result = coverage.result;
+  if (!activateSelection && selectedIds.length > 0) {
+    const activeByScenario = coverage.activeByScenario;
+    const everyBlockCovered = selectedIds.every((selectedId) =>
+      activeByScenario.some((active) => active.has(selectedId))
+    );
+    if (!everyBlockCovered) {
+      selectionIssue = {
+        severity: 'warning',
+        message: 'The current parameter alternatives do not cover every selected block.',
+      };
+    }
+  }
+
+  return {
+    result,
+    variants: effectiveVariants,
+    selectedNodeIds: selectedIds,
+    selectionIssue,
+    coverageWarning: selectionSearchTruncated
+      ? `Showing up to ${maxDisplayedScenarios} parameter alternatives for selected blocks.`
+      : expanded.truncated
+        ? `Showing paths for the first ${maxDisplayedScenarios} parameter combinations only.`
+        : undefined,
+  };
 }

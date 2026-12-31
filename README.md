@@ -52,12 +52,19 @@ are reported. Eligible files are scanned with bounded concurrency.
 **Validate YAML** performs syntax-only YAML validation; it does not apply an
 Azure DevOps pipeline schema or validate service-specific pipeline semantics.
 Use **Generate Decision Paths** to simulate the conditions in either a pipeline
-or an already-expanded YAML document. The command suggests parameter and
-variable values found in condition expressions, highlights the route for the
-selected scenario in a Mermaid preview, and shows both branches when an
-expression is unsupported by the local evaluator or requires Azure runtime
-context. Status functions are simulated assuming previous work succeeded;
-actual Azure dependency and cancellation state cannot be inferred locally.
+or an already-expanded YAML document. Its interactive diagram exposes parameter
+and variable values found in condition expressions; select several candidate
+values to see the union of their covered routes. Click a block to find values
+that activate it, or Ctrl-click blocks to add alternatives that activate each
+selected block; the diagram combines their routes rather than requiring one
+route to pass through every block. Blocks that cannot be activated by available
+values are reported in red; unresolved conditions remain yellow. A block's
+upper-right arrow opens its original YAML source,
+including the exact condition or template location rather than the generated
+expansion. The legend explains node and route markings; consecutive actions are
+grouped into one block until a condition or branch. Status functions are
+simulated assuming previous work succeeded; actual Azure dependency and
+cancellation state cannot be inferred locally.
 Optional conditions and stage, job, and step parameters
 can be enabled with the `adoInspector.showConditions`,
 `adoInspector.showStageParameters`, `adoInspector.showJobParameters`, and

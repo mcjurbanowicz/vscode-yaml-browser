@@ -13,9 +13,9 @@ import { TemplateExpander } from './templates/TemplateExpander';
 import { YamlControlsViewProvider } from './tree/YamlControlsView';
 import {
   collectScenarioInputs,
-  generateDecisionPaths,
-  ScenarioInput,
+  createDecisionPathPanelState,
 } from './decision/DecisionPathGenerator';
+import { showDecisionPathPanel } from './decision/DecisionPathPanel';
 
 /**
  * Azure DevOps YAML Inspector Extension
@@ -446,110 +446,88 @@ export class ADOYAMLInspectorExtension {
     }
 
     try {
-      const expandedContent = await this.templateExpander.expand(
+      const expansion = await this.templateExpander.expandWithSourceMap(
         document.uri.fsPath,
         document.getText()
       );
+      const expandedContent = expansion.content;
       const inputs = collectScenarioInputs(expandedContent);
       const values: Record<string, unknown> = {};
       for (const input of inputs) {
-        const value = await this.promptForScenarioInput(input);
-        if (value.cancelled) {
-          return;
+        if (input.defaultValue !== undefined) {
+          values[input.key] = input.defaultValue;
         }
-        values[input.key] = value.value;
       }
-
-      const result = generateDecisionPaths(expandedContent, values);
-      const inputsTable = inputs.length > 0
-        ? inputs.map((input) =>
-          `| ${input.kind} | \`${input.name}\` | \`${this.formatScenarioValue(values[input.key])}\` |`
-        ).join('\n')
-        : '| (none) | (none) | (none) |';
-      const unresolved = result.unresolvedConditions.length > 0
-        ? `\n\n> Some expressions could not be evaluated. Both branches are shown without a highlighted selection:\n>\n${result.unresolvedConditions.map((condition) => `> - \`${condition.replace(/`/g, '\\`')}\``).join('\n')}`
-        : '';
-      const statusAssumption =
-        '\n\n> Status functions assume prior stages/jobs succeeded; Azure runtime state and service-dependent expressions cannot be predicted locally.';
-      const markdown = [
-        `# Decision paths: ${path.basename(document.uri.fsPath)}`,
-        '',
-        'Highlighted edges show the route selected by the scenario values.',
-        '',
-        '| Input | Name | Simulated value |',
-        '| --- | --- | --- |',
-        inputsTable,
-        '',
-        '```mermaid',
-        result.mermaid,
-        '```',
-        unresolved,
-        statusAssumption,
-      ].join('\n');
-      const previewDocument = await vscode.workspace.openTextDocument({
-        language: 'markdown',
-        content: markdown,
-      });
-      await vscode.commands.executeCommand(
-        'markdown.showPreviewToSide',
-        previewDocument.uri
+      const variants = Object.fromEntries(inputs.map((input) => [
+        input.key,
+        Object.hasOwn(values, input.key) ? [values[input.key]] : [],
+      ]));
+      const initialState = createDecisionPathPanelState(
+        expandedContent,
+        inputs,
+        variants,
+        [],
+        expansion.sourceMap
+      );
+      showDecisionPathPanel(
+        `Decision Path: ${path.basename(document.uri.fsPath)}`,
+        inputs,
+        initialState,
+        (request) => createDecisionPathPanelState(
+          expandedContent,
+          inputs,
+          request.variants,
+          request.selectedNodeIds,
+          expansion.sourceMap,
+          request.type === 'selectNodes'
+        ),
+        async (locations) => {
+          let selectedLocation = locations[0];
+          if (locations.length > 1) {
+            const selected = await vscode.window.showQuickPick(
+              locations.map((location) => ({
+                label: location.range.sourcePath
+                  ? path.basename(location.range.sourcePath)
+                  : path.basename(document.uri.fsPath),
+                description: location.label,
+                detail: location.range.sourcePath
+                  ? vscode.workspace.asRelativePath(
+                    vscode.Uri.file(location.range.sourcePath),
+                    true
+                  )
+                  : undefined,
+                location,
+              })),
+              { placeHolder: 'Choose a source fragment for this sequential block' }
+            );
+            if (!selected) {
+              return;
+            }
+            selectedLocation = selected.location;
+          }
+          const sourceRange = selectedLocation.range;
+          const targetDocument = sourceRange.sourcePath
+            ? await vscode.workspace.openTextDocument(
+              vscode.Uri.file(sourceRange.sourcePath)
+            )
+            : document;
+          if (!Number.isInteger(sourceRange.start) || !Number.isInteger(sourceRange.end) ||
+            sourceRange.end > targetDocument.getText().length) {
+            throw new Error('The YAML source range is no longer available.');
+          }
+          const editor = await vscode.window.showTextDocument(targetDocument, { preview: true });
+          const range = new vscode.Range(
+            targetDocument.positionAt(sourceRange.start),
+            targetDocument.positionAt(sourceRange.end)
+          );
+          editor.selection = new vscode.Selection(range.start, range.end);
+          editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        }
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       vscode.window.showErrorMessage(`Could not generate decision paths: ${message}`);
     }
-  }
-
-  private async promptForScenarioInput(
-    input: ScenarioInput
-  ): Promise<{ cancelled: true } | { cancelled: false; value: unknown }> {
-    const choices: Array<{
-      label: string;
-      description: string;
-      value: unknown;
-      custom?: boolean;
-    }> =
-      input.candidates.map((value) => ({
-        label: this.formatScenarioValue(value),
-        description: Object.is(value, input.defaultValue) ? 'Declared default' : 'Found in condition',
-        value,
-      }));
-    choices.push({
-      label: 'Enter a custom value...',
-      description: `Set a simulated value for ${input.kind} "${input.name}"`,
-      value: undefined,
-      custom: true,
-    });
-    const selected = await vscode.window.showQuickPick(choices, {
-      placeHolder: `Choose a simulated value for ${input.kind} "${input.name}"`,
-      ignoreFocusOut: true,
-    });
-    if (!selected) {
-      return { cancelled: true };
-    }
-    if (!selected.custom) {
-      return { cancelled: false, value: selected.value };
-    }
-
-    const entered = await vscode.window.showInputBox({
-      prompt: `Enter a value for ${input.kind} "${input.name}" (JSON values are allowed)`,
-      value: input.defaultValue === undefined
-        ? undefined
-        : this.formatScenarioValue(input.defaultValue),
-      ignoreFocusOut: true,
-    });
-    if (entered === undefined) {
-      return { cancelled: true };
-    }
-    try {
-      return { cancelled: false, value: JSON.parse(entered) as unknown };
-    } catch {
-      return { cancelled: false, value: entered };
-    }
-  }
-
-  private formatScenarioValue(value: unknown): string {
-    return typeof value === 'string' ? value : JSON.stringify(value);
   }
 
   private async foldActiveYaml(command: 'editor.foldAll' | 'editor.unfoldAll'): Promise<void> {

@@ -13,6 +13,122 @@ interface ExpansionBudget {
   parameterCharacters: number;
 }
 
+export interface ExpandedSourceRange {
+  expandedRange: { start: number; end: number };
+  sourcePath: string;
+  sourceRange: { start: number; end: number };
+}
+
+export interface TemplateExpansionResult {
+  content: string;
+  sourceMap: ExpandedSourceRange[];
+}
+
+interface YamlSyntaxNode {
+  range?: number[] | null;
+  items?: unknown[];
+}
+
+interface SourceLocation {
+  sourcePath: string;
+  start: number;
+  end: number;
+}
+
+interface SourceEntryLocations {
+  key?: SourceLocation;
+  value?: SourceLocation;
+}
+
+function mapYamlSourceRanges(
+  syntaxRoot: unknown,
+  root: unknown,
+  filePath: string,
+  sourceLocations: WeakMap<object, SourceLocation>,
+  sourceEntryLocations: WeakMap<object, Map<string, SourceEntryLocations>>
+): void {
+  const pending: Array<{ syntax: unknown; value: unknown }> = [
+    { syntax: syntaxRoot, value: root },
+  ];
+  const visited = new WeakSet<object>();
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (!current.value || typeof current.value !== 'object' ||
+      !current.syntax || typeof current.syntax !== 'object') {
+      continue;
+    }
+
+    const syntax = current.syntax as YamlSyntaxNode;
+    const range = syntax.range;
+    if (!sourceLocations.has(current.value) && Array.isArray(range) &&
+      typeof range[0] === 'number' && typeof range[1] === 'number') {
+      sourceLocations.set(current.value, {
+        sourcePath: filePath,
+        start: range[0],
+        end: range[1],
+      });
+    }
+    if (visited.has(current.value)) {
+      continue;
+    }
+    visited.add(current.value);
+    if (!Array.isArray(syntax.items)) {
+      continue;
+    }
+
+    if (Array.isArray(current.value)) {
+      for (let index = 0; index < Math.min(syntax.items.length, current.value.length); index++) {
+        pending.push({ syntax: syntax.items[index], value: current.value[index] });
+      }
+      continue;
+    }
+
+    for (const item of syntax.items) {
+      if (!item || typeof item !== 'object') {
+        continue;
+      }
+      const pair = item as { key?: { value?: unknown }; value?: unknown };
+      const key = pair.key?.value;
+      if ((typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'boolean') ||
+        !Object.hasOwn(current.value, String(key))) {
+        continue;
+      }
+      const propertyName = String(key);
+      const properties = sourceEntryLocations.get(current.value) ?? new Map();
+      const propertyLocations = properties.get(propertyName) ?? {};
+      const keyLocation = sourceLocationForSyntax(filePath, pair.key);
+      const valueLocation = sourceLocationForSyntax(filePath, pair.value);
+      if (keyLocation) {
+        propertyLocations.key = keyLocation;
+      }
+      if (valueLocation) {
+        propertyLocations.value = valueLocation;
+      }
+      properties.set(propertyName, propertyLocations);
+      sourceEntryLocations.set(current.value, properties);
+      pending.push({
+        syntax: pair.value,
+        value: (current.value as Record<string, unknown>)[propertyName],
+      });
+    }
+  }
+}
+
+function sourceLocationForSyntax(
+  filePath: string,
+  syntax: unknown
+): SourceLocation | undefined {
+  if (!syntax || typeof syntax !== 'object') {
+    return undefined;
+  }
+  const range = (syntax as YamlSyntaxNode).range;
+  if (!Array.isArray(range) || typeof range[0] !== 'number' ||
+    typeof range[1] !== 'number') {
+    return undefined;
+  }
+  return { sourcePath: filePath, start: range[0], end: range[1] };
+}
+
 const parameterExpression = /^\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}$/;
 const embeddedParameterExpression = /\$\{\{\s*parameters\.([A-Za-z_][\w]*)\s*\}\}/g;
 
@@ -22,6 +138,11 @@ export class TemplateExpander {
   private readonly maxExpansionDepth = 20;
   private readonly maxValueDepth = 100;
   private readonly maxExpandedCharacters = 5 * 1024 * 1024;
+  private sourceLocations = new WeakMap<
+    object,
+    SourceLocation
+  >();
+  private sourceEntryLocations = new WeakMap<object, Map<string, SourceEntryLocations>>();
 
   constructor(workspaceRoot?: string) {
     this.workspaceRoot = workspaceRoot ? path.resolve(workspaceRoot) : process.cwd();
@@ -34,6 +155,17 @@ export class TemplateExpander {
       throw new Error(
         `Template parameter resolution exceeds the ${this.maxExpandedCharacters}-character budget.`
       );
+    }
+  }
+
+  private copySourceLocation(source: object, target: object): void {
+    const location = this.sourceLocations.get(source);
+    if (location) {
+      this.sourceLocations.set(target, location);
+    }
+    const entryLocations = this.sourceEntryLocations.get(source);
+    if (entryLocations) {
+      this.sourceEntryLocations.set(target, entryLocations);
     }
   }
 
@@ -53,6 +185,15 @@ export class TemplateExpander {
   }
 
   async expand(filePath: string, content: string): Promise<string> {
+    return (await this.expandWithSourceMap(filePath, content)).content;
+  }
+
+  async expandWithSourceMap(
+    filePath: string,
+    content: string
+  ): Promise<TemplateExpansionResult> {
+    this.sourceLocations = new WeakMap();
+    this.sourceEntryLocations = new WeakMap();
     if (!this.workspaceRootExplicit) {
       this.workspaceRoot = path.dirname(path.resolve(filePath));
     }
@@ -79,7 +220,100 @@ export class TemplateExpander {
     if (Buffer.byteLength(output, 'utf8') > this.maxExpandedCharacters) {
       throw new Error(`Expanded template output exceeds ${this.maxExpandedCharacters} characters.`);
     }
-    return output;
+    const outputDocument = yaml.parseDocument(output, { prettyErrors: true });
+    const outputErrors = outputDocument.errors;
+    if (outputErrors.length > 0) {
+      throw new Error(
+        `Could not parse expanded YAML: ${outputErrors.map((error) => error.message).join('; ')}`
+      );
+    }
+    const sourceMap: ExpandedSourceRange[] = [];
+    this.mapExpandedSourceRanges(outputDocument.contents, expanded, sourceMap);
+    return { content: output, sourceMap };
+  }
+
+  private mapExpandedSourceRanges(
+    syntaxRoot: unknown,
+    root: unknown,
+    sourceMap: ExpandedSourceRange[]
+  ): void {
+    const pending: Array<{ syntax: unknown; value: unknown }> = [
+      { syntax: syntaxRoot, value: root },
+    ];
+    const visited = new WeakSet<object>();
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (!current.value || typeof current.value !== 'object' ||
+        !current.syntax || typeof current.syntax !== 'object') {
+        continue;
+      }
+
+      const syntax = current.syntax as YamlSyntaxNode;
+      const range = syntax.range;
+      const source = this.sourceLocations.get(current.value);
+      if (source && Array.isArray(range) &&
+        typeof range[0] === 'number' && typeof range[1] === 'number') {
+        sourceMap.push({
+          expandedRange: { start: range[0], end: range[1] },
+          sourcePath: source.sourcePath,
+          sourceRange: { start: source.start, end: source.end },
+        });
+      }
+      if (visited.has(current.value)) {
+        continue;
+      }
+      visited.add(current.value);
+      if (!Array.isArray(syntax.items)) {
+        continue;
+      }
+
+      if (Array.isArray(current.value)) {
+        for (let index = 0; index < Math.min(syntax.items.length, current.value.length); index++) {
+          pending.push({ syntax: syntax.items[index], value: current.value[index] });
+        }
+        continue;
+      }
+      for (const item of syntax.items) {
+        if (!item || typeof item !== 'object') {
+          continue;
+        }
+        const pair = item as { key?: { value?: unknown }; value?: unknown };
+        const key = pair.key?.value;
+        if ((typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'boolean') ||
+          !Object.hasOwn(current.value, String(key))) {
+          continue;
+        }
+        const propertyLocations = this.sourceEntryLocations.get(current.value)?.get(String(key));
+        const keyRange = (pair.key as YamlSyntaxNode | undefined)?.range;
+        const valueRange = (pair.value as YamlSyntaxNode | undefined)?.range;
+        if (propertyLocations?.key && Array.isArray(keyRange) &&
+          typeof keyRange[0] === 'number' && typeof keyRange[1] === 'number') {
+          sourceMap.push({
+            expandedRange: { start: keyRange[0], end: keyRange[1] },
+            sourcePath: propertyLocations.key.sourcePath,
+            sourceRange: {
+              start: propertyLocations.key.start,
+              end: propertyLocations.key.end,
+            },
+          });
+        }
+        if (propertyLocations?.value && Array.isArray(valueRange) &&
+          typeof valueRange[0] === 'number' && typeof valueRange[1] === 'number') {
+          sourceMap.push({
+            expandedRange: { start: valueRange[0], end: valueRange[1] },
+            sourcePath: propertyLocations.value.sourcePath,
+            sourceRange: {
+              start: propertyLocations.value.start,
+              end: propertyLocations.value.end,
+            },
+          });
+        }
+        pending.push({
+          syntax: pair.value,
+          value: (current.value as Record<string, unknown>)[String(key)],
+        });
+      }
+    }
   }
 
   private async expandFile(
@@ -108,11 +342,20 @@ export class TemplateExpander {
       throw new Error(`No YAML content found in ${filePath}.`);
     }
 
-    const root = this.combineDocuments(
-      documents
-        .filter((document) => document.contents !== null)
-        .map((document) => document.toJS())
-    );
+    const roots = documents
+      .filter((document) => document.contents !== null)
+      .map((document) => {
+        const value = document.toJS();
+        mapYamlSourceRanges(
+          document.contents,
+          value,
+          filePath,
+          this.sourceLocations,
+          this.sourceEntryLocations
+        );
+        return value;
+      });
+    const root = this.combineDocuments(roots);
     const parameterValues = this.resolveParameters(root, suppliedParameters, budget);
     const nextAncestors = new Set(ancestors).add(normalizedPath);
 
@@ -297,6 +540,7 @@ export class TemplateExpander {
             expanded.push(result);
           }
         }
+        this.copySourceLocation(value, expanded);
         return expanded;
       } finally {
         activeValues.delete(value);
@@ -343,6 +587,7 @@ export class TemplateExpander {
           childSectionContext
         );
       }
+      this.copySourceLocation(objectValue, expanded);
       return expanded;
     } finally {
       activeValues.delete(objectValue);
@@ -590,16 +835,20 @@ export class TemplateExpander {
       active.add(value);
       try {
         if (Array.isArray(value)) {
-          return value.map((item) =>
+          const resolved = value.map((item) =>
             this.resolveValue(item, parameters, resolving, active, valueDepth + 1)
           );
+          this.copySourceLocation(value, resolved);
+          return resolved;
         }
-        return Object.fromEntries(
+        const resolved = Object.fromEntries(
           Object.entries(value).map(([key, child]) => [
             key,
             this.resolveValue(child, parameters, resolving, active, valueDepth + 1),
           ])
         );
+        this.copySourceLocation(value, resolved);
+        return resolved;
       } finally {
         active.delete(value);
       }

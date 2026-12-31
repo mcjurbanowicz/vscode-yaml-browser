@@ -9,6 +9,7 @@ const { YamlValidator } = require('../out/validation/YamlValidator');
 const { TemplateExpander } = require('../out/templates/TemplateExpander');
 const {
   collectScenarioInputs,
+  createDecisionPathPanelState,
   generateDecisionPaths,
 } = require('../out/decision/DecisionPathGenerator');
 const { buildYamlStructure } = require('../out/tree/YamlStructure');
@@ -81,6 +82,185 @@ test('generates scenario-highlighted paths for stage, job, and step conditions',
   assert.match(result.mermaid, /eq\(variables\['Build\.SourceBranch'\], 'main'\)/);
   assert.equal(result.unresolvedConditions.length, 0);
   assert.match(result.mermaid, /linkStyle/);
+  assert.ok(result.graph.nodes.some((node) => node.shape === 'decision'));
+  assert.ok(result.graph.edges.some((edge) => edge.label === 'true' && edge.highlighted));
+
+  const alternate = generateDecisionPaths(content, {
+    'parameters.deploy': false,
+    'variables.Build.SourceBranch': 'main',
+  });
+  assert.ok(alternate.graph.edges.some((edge) => edge.label === 'false' && edge.highlighted));
+});
+
+test('groups sequential steps and maps diagram nodes back to YAML ranges', () => {
+  const content = [
+    'parameters:',
+    '  - name: runThird',
+    '    default: true',
+    'jobs:',
+    '  - job: Build',
+    '    steps:',
+    '      - script: echo first',
+    '        displayName: First',
+    '      - script: echo second',
+    '        displayName: Second',
+    '      - script: echo conditional',
+    '        displayName: Conditional',
+    '        condition: eq(parameters.runThird, true)',
+    '      - script: echo fourth',
+    '        displayName: Fourth',
+    '      - script: echo fifth',
+    '        displayName: Fifth',
+  ].join('\n');
+
+  const result = generateDecisionPaths(content, { 'parameters.runThird': true });
+  const groups = result.graph.nodes.filter((node) => node.members);
+  const firstSteps = groups.find((node) => node.members.includes('First'));
+  assert.deepEqual(firstSteps?.members, ['Job Build', 'First', 'Second']);
+  assert.ok(firstSteps?.navigationRange);
+  assert.doesNotMatch(firstSteps.label, /^Sequential steps/);
+  assert.match(firstSteps.label, /\nFirst\nSecond$/);
+  assert.deepEqual(
+    groups.find((node) => node.members.includes('Fourth'))?.members,
+    ['Fourth', 'Fifth']
+  );
+  const firstStepSource = content.slice(
+    firstSteps.navigationRange.start,
+    firstSteps.navigationRange.end
+  );
+  assert.ok(firstStepSource.includes('displayName: First'));
+  assert.ok(firstStepSource.includes('displayName: Second'));
+  assert.ok(!firstStepSource.includes('job: Build'));
+  const condition = result.graph.nodes.find((node) => node.shape === 'decision');
+  assert.ok(condition?.sourceRange);
+  const conditionSource = content.slice(condition.sourceRange.start, condition.sourceRange.end);
+  assert.match(conditionSource, /condition: eq\(parameters\.runThird, true\)/);
+  assert.ok(!conditionSource.includes('displayName: Conditional'));
+});
+
+test('shows coverage for multiple parameter alternatives', () => {
+  const content = [
+    'parameters:',
+    '  - name: mode',
+    "    values: [alpha, beta]",
+    'stages:',
+    '  - stage: Alpha',
+    "    condition: eq(parameters.mode, 'alpha')",
+    '  - stage: Beta',
+    "    condition: eq(parameters.mode, 'beta')",
+  ].join('\n');
+  const inputs = collectScenarioInputs(content);
+  const state = createDecisionPathPanelState(
+    content,
+    inputs,
+    { 'parameters.mode': ['alpha', 'beta'] },
+    []
+  );
+  const alpha = state.result.graph.nodes.find((node) => node.label.includes('Stage: Alpha'));
+  const beta = state.result.graph.nodes.find((node) => node.label.includes('Stage: Beta'));
+  assert.ok(alpha && beta);
+  assert.ok(state.result.graph.edges.some((edge) => edge.to === alpha.id && edge.highlighted));
+  assert.ok(state.result.graph.edges.some((edge) => edge.to === beta.id && edge.highlighted));
+});
+
+test('selecting blocks expands parameter alternatives to cover each selected block', () => {
+  const content = [
+    'parameters:',
+    '  - name: mode',
+    "    values: [alpha, beta]",
+    'stages:',
+    '  - stage: Alpha',
+    "    condition: eq(parameters.mode, 'alpha')",
+    '  - stage: Beta',
+    "    condition: eq(parameters.mode, 'beta')",
+  ].join('\n');
+  const inputs = collectScenarioInputs(content);
+  const graph = generateDecisionPaths(content, {}).graph;
+  const alpha = graph.nodes.find((node) => node.label.includes('Stage: Alpha'));
+  const beta = graph.nodes.find((node) => node.label.includes('Stage: Beta'));
+  assert.ok(alpha && beta);
+
+  const singleSelection = createDecisionPathPanelState(
+    content,
+    inputs,
+    { 'parameters.mode': ['alpha'] },
+    [beta.id],
+    [],
+    true
+  );
+  assert.deepEqual(singleSelection.variants['parameters.mode'], ['beta']);
+  assert.ok(singleSelection.result.graph.edges.some((edge) =>
+    edge.to === beta.id && edge.highlighted
+  ));
+  assert.equal(singleSelection.selectionIssue, undefined);
+
+  const multiSelection = createDecisionPathPanelState(
+    content,
+    inputs,
+    { 'parameters.mode': ['alpha'] },
+    [alpha.id, beta.id],
+    [],
+    true
+  );
+  assert.equal(multiSelection.selectionIssue, undefined);
+  assert.deepEqual(multiSelection.variants['parameters.mode'], ['alpha', 'beta']);
+  assert.ok(multiSelection.result.graph.edges.some((edge) =>
+    edge.to === alpha.id && edge.highlighted
+  ));
+  assert.ok(multiSelection.result.graph.edges.some((edge) =>
+    edge.to === beta.id && edge.highlighted
+  ));
+});
+
+test('combines sequential stage and job blocks but leaves conditions explicit', () => {
+  const result = generateDecisionPaths([
+    'parameters:',
+    '  - name: runJob',
+    '    default: true',
+    'stages:',
+    '  - stage: Build',
+    '    jobs:',
+    '      - job: Compile',
+    '        steps:',
+    '          - script: echo build',
+    '  - stage: Verify',
+    '    jobs:',
+    '      - job: Tests',
+    '        condition: eq(parameters.runJob, true)',
+    '        steps:',
+    '          - script: echo tests',
+  ].join('\n'), { 'parameters.runJob': true });
+
+  assert.ok(result.graph.nodes.some((node) =>
+    node.label.includes('Stage: Build') && node.label.includes('Job: Compile')
+  ));
+  assert.ok(result.graph.nodes.some((node) => node.shape === 'decision'));
+  assert.ok(!result.graph.nodes.some((node) =>
+    node.label.includes('Stage: Verify') && node.label.includes('Job: Tests')
+  ));
+});
+
+test('joins adjacent action blocks into one path when there is no decision between them', () => {
+  const result = generateDecisionPaths([
+    'stages:',
+    '  - stage: Cleanup',
+    '    jobs:',
+    '      - job: CleanupJob',
+    '        steps:',
+    '          - script: echo first',
+    '            displayName: First',
+    '          - script: echo second',
+    '            displayName: Second',
+  ].join('\n'), {});
+
+  const actions = result.graph.nodes.filter((node) => node.shape === 'action');
+  assert.equal(actions.length, 1);
+  assert.deepEqual(actions[0].label.split('\n'), [
+    'Stage: Cleanup',
+    'Job: CleanupJob',
+    'First',
+    'Second',
+  ]);
 });
 
 test('keeps unknown Azure runtime expressions as unresolved branches', () => {
@@ -95,8 +275,8 @@ test('keeps unknown Azure runtime expressions as unresolved branches', () => {
 
   assert.equal(result.unresolvedConditions.length, 1);
   assert.match(result.unresolvedConditions[0], /dependencies\.Build\.result/);
-  assert.match(result.mermaid, /Yes/);
-  assert.match(result.mermaid, /No/);
+  assert.match(result.mermaid, /true/);
+  assert.match(result.mermaid, /false/);
 });
 
 test('models Azure compile-time if and else branches', () => {
@@ -118,6 +298,33 @@ test('models Azure compile-time if and else branches', () => {
   assert.match(result.mermaid, /Stage: SkipBuild/);
   assert.match(result.mermaid, /Include stage block/);
   assert.equal(result.unresolvedConditions.length, 0);
+});
+
+test('keeps adjacent independent compile-time if blocks as separate gates', () => {
+  const content = [
+    'parameters:',
+    '  - name: first',
+    '    default: true',
+    '  - name: second',
+    '    default: true',
+    'stages:',
+    '  - ${{ if eq(parameters.first, true) }}:',
+    '      - stage: First',
+    '  - ${{ if eq(parameters.second, true) }}:',
+    '      - stage: Second',
+    '  - stage: Always',
+  ].join('\n');
+
+  const result = generateDecisionPaths(content, {
+    'parameters.first': true,
+    'parameters.second': true,
+  });
+  const labels = result.graph.nodes.map((node) => node.label);
+  assert.equal(labels.filter((label) => label === 'Stage: First').length, 1);
+  assert.equal(labels.filter((label) => label === 'Stage: Second').length, 1);
+  assert.equal(labels.filter((label) => label === 'Stage: Always').length, 1);
+  assert.equal(labels.filter((label) => label.includes('parameters.first')).length, 1);
+  assert.equal(labels.filter((label) => label.includes('parameters.second')).length, 1);
 });
 
 test('expands nested stage, job, and step templates with parameters', async (t) => {
@@ -158,6 +365,7 @@ test('expands nested stage, job, and step templates with parameters', async (t) 
       '    default: echo default',
       'jobs:',
       '  - job: BuildJob',
+      "    condition: eq(parameters.runBuild, true)",
       '    steps:',
       '      - template: ../steps/commands.yml',
       '        parameters:',
@@ -179,11 +387,11 @@ test('expands nested stage, job, and step templates with parameters', async (t) 
     ].join('\n')
   );
 
-  const result = await new TemplateExpander().expand(
+  const expansion = await new TemplateExpander().expandWithSourceMap(
     path.join(fixtureRoot, 'pipeline.yml'),
     pipeline
   );
-  const expanded = yaml.parse(result);
+  const expanded = yaml.parse(expansion.content);
 
   assert.equal(expanded.stages[0].stage, 'Build');
   assert.equal(expanded.stages[0].jobs[0].job, 'BuildJob');
@@ -191,7 +399,31 @@ test('expands nested stage, job, and step templates with parameters', async (t) 
     expanded.stages[0].jobs[0].steps.map((step) => step.script),
     ['echo from job', 'echo from parameter list', 'echo from steps template']
   );
-  assert.equal(result.includes('template:'), false);
+  assert.equal(expansion.content.includes('template:'), false);
+  const paths = generateDecisionPaths(expansion.content, {}, expansion.sourceMap);
+  const groupedSteps = paths.graph.nodes.find((node) =>
+    node.members?.includes('echo from job')
+  );
+  const jobTemplateLocation = groupedSteps?.sourceLocations?.find((location) =>
+    location.range.sourcePath?.endsWith(path.join('jobs', 'build.yml'))
+  );
+  assert.ok(jobTemplateLocation);
+  const source = await fs.readFile(jobTemplateLocation.range.sourcePath, 'utf8');
+  assert.match(
+    source.slice(jobTemplateLocation.range.start, jobTemplateLocation.range.end),
+    /parameters\.scriptText/
+  );
+  const jobCondition = paths.graph.nodes.find((node) =>
+    node.shape === 'decision' && node.label.includes('parameters.runBuild')
+  );
+  assert.ok(jobCondition?.sourceRange?.sourcePath.endsWith(path.join('jobs', 'build.yml')));
+  const conditionSource = await fs.readFile(jobCondition.sourceRange.sourcePath, 'utf8');
+  const conditionText = conditionSource.slice(
+    jobCondition.sourceRange.start,
+    jobCondition.sourceRange.end
+  );
+  assert.match(conditionText, /condition: eq\(parameters\.runBuild, true\)/);
+  assert.ok(!conditionText.includes('steps:'));
 });
 
 test('rejects template parameter paths that escape the workspace', async (t) => {

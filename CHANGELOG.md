@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.20
+- Added multi-alternative route coverage; Ctrl-clicking blocks expands parameter alternatives to activate each selected block and combines their routes.
+- Moved source navigation to a block corner action, preserved the diagram viewport, and narrowed condition links to the condition's source range.
+- Displayed grouped sequential actions as one item per line without a group-count heading.
+
 ## 0.0.19
 - Bound YAML expansion, persistent cache size, and directory scan work; reject cyclic aliases and malformed cache data.
 - Debounced editor parsing and added explicit scan diagnostics, with glob paths consistently relative to the scan root.
