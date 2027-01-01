@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.21
+- Improved decision path diagram layout with left-aligned graph rows.
+- Reduced the minimum block height and made block height fit its content.
+- Positioned the start block in the diagram's upper-left corner.
+
 ## 0.0.20
 - Added multi-alternative route coverage; Ctrl-clicking blocks expands parameter alternatives to activate each selected block and combines their routes.
 - Moved source navigation to a block corner action, preserved the diagram viewport, and narrowed condition links to the condition's source range.

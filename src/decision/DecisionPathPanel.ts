@@ -409,17 +409,15 @@ function renderPanel(
         });
         if (!changed) break;
       }
-      const layers = new Map();
-      graph.nodes.forEach(node => {
-        const rank = ranks.get(node.id) || 0;
-        if (!layers.has(rank)) layers.set(rank, []);
-        layers.get(rank).push(node);
-      });
       const nodeWidth = 220;
-      const nodeHeight = Math.max(
-        82,
-        32 + Math.max(...graph.nodes.map(node => wrapLabel(node.label, 31).length)) * 15
-      );
+      const minimumNodeHeight = 28.7;
+      const nodeHeights = new Map(graph.nodes.map(node => [
+        node.id,
+        Math.max(
+          minimumNodeHeight,
+          14 + wrapLabel(node.label, node.sourceRange ? 24 : 31).length * 15
+        ),
+      ]));
       const gapX = 92;
       const gapY = 48;
       const nodesById = new Map(graph.nodes.map(node => [node.id, node]));
@@ -452,44 +450,33 @@ function renderPanel(
           );
         });
 
-      const laneLayers = new Map();
+      const rankLayers = new Map();
       graph.nodes.forEach(node => {
-        const lane = lanes.get(node.id) || 0;
         const rank = ranks.get(node.id) || 0;
-        if (!laneLayers.has(lane)) laneLayers.set(lane, new Map());
-        const layer = laneLayers.get(lane);
-        if (!layer.has(rank)) layer.set(rank, []);
-        layer.get(rank).push(node);
+        if (!rankLayers.has(rank)) rankLayers.set(rank, []);
+        rankLayers.get(rank).push(node);
       });
-      const laneNumbers = Array.from(laneLayers.keys()).sort((left, right) => left - right);
-      const laneWidths = new Map();
-      laneNumbers.forEach(lane => {
-        const layersInLane = laneLayers.get(lane);
-        const maxNodesInLayer = Math.max(
-          1,
-          ...Array.from(layersInLane.values(), nodes => nodes.length)
-        );
-        laneWidths.set(lane, maxNodesInLayer * nodeWidth + (maxNodesInLayer - 1) * gapX);
-      });
-      const laneOffsets = new Map();
-      let totalLaneWidth = 0;
-      laneNumbers.forEach((lane, index) => {
-        laneOffsets.set(lane, totalLaneWidth);
-        totalLaneWidth += laneWidths.get(lane) + (index < laneNumbers.length - 1 ? gapX : 0);
-      });
+      const orderedRanks = Array.from(rankLayers.keys()).sort((left, right) => left - right);
       const positions = new Map();
-      let maxRank = 0;
-      laneLayers.forEach((layersInLane, lane) => {
-        layersInLane.forEach((nodes, rank) => {
-          maxRank = Math.max(maxRank, rank);
-          nodes.forEach((node, index) => positions.set(node.id, {
-            x: 28 + laneOffsets.get(lane) + index * (nodeWidth + gapX),
-            y: 28 + rank * (nodeHeight + gapY),
-          }));
+      let nextY = 28;
+      let diagramWidth = 56;
+      orderedRanks.forEach(rank => {
+        const nodes = rankLayers.get(rank).sort((left, right) =>
+          (lanes.get(left.id) || 0) - (lanes.get(right.id) || 0) ||
+          graph.nodes.indexOf(left) - graph.nodes.indexOf(right)
+        );
+        const rowHeight = Math.max(...nodes.map(node => nodeHeights.get(node.id)));
+        nodes.forEach((node, index) => {
+          const isStart = node.id === graph.nodes[0].id;
+          const x = isStart ? 4 : 28 + index * (nodeWidth + gapX);
+          const y = isStart ? 4 : nextY;
+          positions.set(node.id, { x, y });
+          diagramWidth = Math.max(diagramWidth, x + nodeWidth + 28);
         });
+        nextY += rowHeight + gapY;
       });
-      const width = 56 + totalLaneWidth;
-      const height = 56 + (maxRank + 1) * nodeHeight + maxRank * gapY;
+      const width = diagramWidth;
+      const height = nextY - gapY + 28;
       svg.replaceChildren();
       svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
       svg.setAttribute('width', String(width));
@@ -506,7 +493,7 @@ function renderPanel(
         const to = positions.get(edge.to);
         if (!from || !to) return;
         const startX = from.x + nodeWidth / 2;
-        const startY = from.y + nodeHeight;
+        const startY = from.y + nodeHeights.get(edge.from);
         const endX = to.x + nodeWidth / 2;
         const endY = to.y;
         const bend = Math.max(28, (endY - startY) / 2);
@@ -528,6 +515,7 @@ function renderPanel(
         const selected = outgoing.some(edge => edge.highlighted);
         const userSelected = selectedNodeIds.includes(node.id);
         const canSelect = node.shape === 'action' || node.shape === 'decision';
+        const nodeHeight = nodeHeights.get(node.id);
         const group = svgElement('g', {
           class: 'node ' + node.shape + (selected ? ' selected' : '') +
             (node.shape === 'decision' && !selected ? ' unresolved' : '') +
